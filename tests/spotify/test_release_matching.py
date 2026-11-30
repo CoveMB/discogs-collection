@@ -345,20 +345,69 @@ class SpotifyReleaseMatchingTests(unittest.TestCase):
                 self.assertEqual(result.decisions, ())
                 self.assertIn("incomplete album metadata", result.diagnostic)
 
+    def test_focused_catalogue_edition_can_veto_ordinary_album_matches(self) -> None:
+        rows = tuple(source_track(index, name) for index, name in enumerate(("Opening", "Horizon", "Closing"), 1))
+        album = replace(album_candidate(), total_tracks=len(rows))
+        rival = replace(album_candidate("other-edition"), total_tracks=len(rows))
+        tracks = tuple(album_track(i, row.track_name) for i, row in enumerate(rows, 1))
+        rival_tracks = tuple(replace(track, uri=f"spotify:track:rival{index}")
+                             for index, track in enumerate(tracks, 1))
+        for competing, expected in ((True, 0), (False, len(rows))):
+            with self.subTest(competing=competing):
+                listing = rival_tracks if competing else tuple(
+                    replace(track, artists=("Someone Else",)) for track in rival_tracks
+                )
+                client = CoveredAlbumLookupClient(
+                    (album,), {album.album_id: tracks, rival.album_id: listing},
+                    focused_candidates=(album, rival), broad_complete=False,
+                )
+                result = resolve_release_with_album(
+                    rows, client, "access-token", source_tracklist=complete_pressing(rows, "Example Artist"),
+                )
+
+                self.assertEqual(len(result.decisions), expected)
+                self.assertEqual(client.album_track_requests, [("access-token", album.album_id), ("access-token", rival.album_id)])
+                if competing:
+                    self.assertIn("2 Spotify album editions", result.diagnostic)
+
+    def test_conflicting_album_observations_cannot_match_through_broad_results_or_cached_hints(self) -> None:
+        rows = tuple(source_track(index, name) for index, name in enumerate(("Opening", "Horizon", "Closing"), 1))
+        album = replace(album_candidate(), total_tracks=len(rows))
+        tracks = tuple(album_track(i, row.track_name) for i, row in enumerate(rows, 1))
+        first = tracks[0]
+        hint = SpotifyTrackCandidate(first.uri, first.name, first.artists, album.name, album.album_id)
+        for broad_album in (album, replace(album, name="Some Other Album")):
+            with self.subTest(album_title=broad_album.name):
+                client = CoveredAlbumLookupClient(
+                    (broad_album,), {album.album_id: tracks},
+                    focused_candidates=(replace(broad_album, total_tracks=len(rows) + 1),), broad_complete=False,
+                )
+
+                result = resolve_release_with_album(
+                    rows, client, "access-token", fallback_track_candidates=(hint,),
+                    source_tracklist=complete_pressing(rows, "Example Artist"),
+                )
+
+                self.assertEqual(result.decisions, ())
+                self.assertIn("conflicting", result.diagnostic)
+                self.assertEqual(client.album_track_requests, [])
+
     def test_focused_album_does_not_supply_loose_positional_fallback_via_cached_hint(self) -> None:
         rows = (source_track(1, "Opening Signal"), source_track(2, "Unrelated Source"), source_track(3, "Last Signal"))
         album = replace(album_candidate(), total_tracks=3)
         tracks = (album_track(1, "Opening Signal"), album_track(2, "Unrelated Result"), album_track(3, "Last Signal"))
-        client = CoveredAlbumLookupClient((), {album.album_id: tracks}, focused_candidates=(album,))
         hint = SpotifyTrackCandidate("spotify:track:1", "Opening Signal", album.artists, album.name, album.album_id)
-
-        result = resolve_release_with_album(
-            rows, client, "access-token", fallback_track_candidates=(hint,),
-            source_tracklist=complete_pressing(rows, "Example Artist"),
-        )
-
-        self.assertEqual([decision.spotify_uri for decision in result.decisions], ["spotify:track:1", "spotify:track:3"])
-        self.assertEqual(client.album_track_requests, [("access-token", album.album_id)])
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                client = CoveredAlbumLookupClient(
+                    (), {album.album_id: tracks}, focused_candidates=(replace(album, has_complete_album_metadata=complete),),
+                )
+                result = resolve_release_with_album(
+                    rows, client, "access-token", fallback_track_candidates=(hint,),
+                    source_tracklist=complete_pressing(rows, "Example Artist"),
+                )
+                self.assertEqual([decision.spotify_uri for decision in result.decisions], ["spotify:track:1", "spotify:track:3"])
+                self.assertEqual(client.album_track_requests, [("access-token", album.album_id)])
 
     def test_album_search_callback_counts_failed_focused_dispatch(self) -> None:
         class FailedFocusedClient(CoveredAlbumLookupClient):

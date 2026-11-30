@@ -584,6 +584,18 @@ class SpotifyClientTests(unittest.TestCase):
                 self.assertEqual(tracks[-1].uri, f"spotify:track:song{count}")
                 self.assertIs(tracks[-1].is_playable, False if label == "restricted track" else None)
 
+    def test_album_tracklist_requires_valid_track_ids_when_only_uri_is_supplied(self):
+        track = {"name": "Opening", "artists": [{"name": "North"}], "disc_number": 1, "track_number": 1}
+        for identifier, expected in (("cut1", True), ("cut-1", False), ("cüt1", False)):
+            with self.subTest(identifier=identifier):
+                page = {"items": [{**track, "uri": f"spotify:track:{identifier}"}],
+                        "offset": 0, "limit": 50, "total": 1, "next": None}
+                client = SpotifyClient(transport=lambda request: HttpResponse(200, {}, json.dumps(page)))
+
+                _, complete = client.get_album_tracks_with_coverage("access-token", "edition1")
+
+                self.assertEqual(complete, expected)
+
     def test_get_album_tracks_with_coverage_propagates_malformed_items(self):
         for items in (None, {}):
             with self.subTest(items=items):

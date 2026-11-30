@@ -285,7 +285,7 @@ def resolve_release_with_album(
 
     legacy_result = _resolve_ordinary_album_matches(
         source_tracks, broad_candidates, album_search_query, search_count, fallback_track_candidates, source_pressing,
-        listing, set(listings), {album.album_id for album in focused_candidates},
+        listing, set(listings), focused_candidates,
     )
     diagnostic = legacy_result.diagnostic
     if diagnostic and proof.diagnostic:
@@ -303,16 +303,27 @@ def _resolve_ordinary_album_matches(
     source_pressing: ReleaseTracklistLookup | None,
     listing: Callable[[str], tuple[tuple[SpotifyAlbumTrack, ...], bool]],
     previously_fetched_ids: set[str],
-    focused_album_ids: set[str],
+    focused_candidates: Sequence[SpotifyAlbumCandidate],
 ) -> SpotifyReleaseAlbumMatchResult:
     normalized_source_album_name = normalize_alphanumeric_spacing(source_tracks[0].album_name)
+    observations = _album_observations_by_id((*candidates, *focused_candidates))
+    conflicting_ids = {album_id for album_id, variants in observations.items() if _album_observations_conflict(variants)}
+    fallback_track_candidates = tuple(candidate for candidate in fallback_track_candidates
+                                      if candidate.album_id not in conflicting_ids)
+
+    def matches_album_title(candidate: SpotifyAlbumCandidate) -> bool:
+        return bool(candidate.album_id and candidate.album_id not in conflicting_ids
+                    and normalize_alphanumeric_spacing(candidate.name) == normalized_source_album_name)
+
     exact_album_candidates_by_id: dict[str, SpotifyAlbumCandidate] = {}
     for candidate in candidates:
-        if (
-            candidate.album_id
-            and normalize_alphanumeric_spacing(candidate.name) == normalized_source_album_name
-        ):
+        if matches_album_title(candidate):
             exact_album_candidates_by_id.setdefault(candidate.album_id, candidate)
+    focused_only_ids = {candidate.album_id for candidate in focused_candidates} - exact_album_candidates_by_id.keys()
+    focused_only_by_id: dict[str, SpotifyAlbumCandidate] = {}
+    for candidate in focused_candidates:
+        if candidate.album_id in focused_only_ids and candidate.has_complete_album_metadata and matches_album_title(candidate):
+            focused_only_by_id.setdefault(candidate.album_id, candidate)
     exact_album_candidates = tuple(exact_album_candidates_by_id.values())
     candidates_came_from_track_search = False
     if not exact_album_candidates:
@@ -325,14 +336,14 @@ def _resolve_ordinary_album_matches(
             return SpotifyReleaseAlbumMatchResult(
                 decisions=(),
                 search_count=search_count,
-                diagnostic="Spotify returned no album candidate with a matching title",
+                diagnostic=("Spotify returned conflicting album metadata" if conflicting_ids
+                            else "Spotify returned no album candidate with a matching title"),
                 used_fallback_track_candidates=bool(
                     album_candidates_from_track_candidates(source_tracks, fallback_track_candidates)
                 ),
             )
         candidates_came_from_track_search = True
     direct_fetch_ids = previously_fetched_ids | {album.album_id for album in exact_album_candidates}
-    focused_only_ids = focused_album_ids - exact_album_candidates_by_id.keys()
     if len(direct_fetch_ids) > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
         return SpotifyReleaseAlbumMatchResult(
             decisions=(),
@@ -377,9 +388,26 @@ def _resolve_ordinary_album_matches(
             )
         assessments += tuple(assess_album(album) for album in remaining_candidates)
 
-    validation_diagnostics = tuple(assessment.diagnostic for assessment in assessments)
     validated_matches = [assessment for assessment in assessments if assessment.decisions]
-    decisions = choose_validated_album_match(tuple(assessment.decisions for assessment in assessments))
+    focused_rivals: tuple[_AlbumAssessment, ...] = ()
+    if len(validated_matches) == 1:
+        # Focused-only results can veto an ordinary match based on their exact tracks.
+        checked_ids = {assessment.album.album_id for assessment in assessments}
+        rival_ids = focused_only_by_id.keys() - checked_ids
+        if len(previously_fetched_ids | checked_ids | rival_ids) > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
+            return SpotifyReleaseAlbumMatchResult(
+                decisions=(), search_count=search_count,
+                diagnostic="The five-album fetch limit prevented checking all matching-title Spotify editions",
+                validation_diagnostics=tuple(assessment.diagnostic for assessment in assessments),
+                used_fallback_track_candidates=candidates_came_from_track_search,
+            )
+        focused_rivals = tuple(
+            assess_album(album) for album_id, album in focused_only_by_id.items() if album_id in rival_ids
+        )
+    validation_diagnostics = tuple(assessment.diagnostic for assessment in (*assessments, *focused_rivals))
+    competing_matches = [assessment for assessment in focused_rivals if assessment.decisions]
+    validated_matches.extend(competing_matches)
+    decisions = choose_validated_album_match(tuple(assessment.decisions for assessment in validated_matches))
     if not validated_matches:
         diagnostic = (
             "matching-title Spotify albums failed sequence validation: "
@@ -405,12 +433,14 @@ def _resolve_ordinary_album_matches(
         )
     else:
         diagnostic = ""
+    if diagnostic and conflicting_ids:
+        diagnostic += ". Spotify returned conflicting album metadata"
     if candidates_came_from_track_search:
         decisions = mark_track_candidate_album_decisions(
             decisions, strict_album_recovery=checking_cached_after_direct_rejection,
         )
     aligned_album_positions = ()
-    if source_pressing is not None:
+    if source_pressing is not None and not competing_matches:
         aligned_album_positions = tuple(
             position
             for assessment in assessments
@@ -447,6 +477,27 @@ def _album_credit_is_compatible(
     )
 
 
+def _album_observations_by_id(albums: Sequence[SpotifyAlbumCandidate]) -> dict[str, list[SpotifyAlbumCandidate]]:
+    by_id: dict[str, list[SpotifyAlbumCandidate]] = {}
+    for album in albums:
+        if album.album_id:
+            by_id.setdefault(album.album_id, []).append(album)
+    return by_id
+
+
+def _album_observations_conflict(variants: Sequence[SpotifyAlbumCandidate]) -> bool:
+    known_metadata = {
+        (normalize_recording_evidence_text(album.name), album.total_tracks, album.uri)
+        for album in variants if album.has_complete_album_metadata
+    }
+    known_credits = {
+        _ordered_credit_keys(album.artists)
+        for album in variants
+        if album.has_complete_album_metadata and album.artist_credits_complete and album.artists
+    }
+    return len(known_metadata) > 1 or len(known_credits) > 1
+
+
 def _pressing_album_candidates(
     album_title: str,
     release_credits: tuple[str, ...],
@@ -454,10 +505,7 @@ def _pressing_album_candidates(
     albums: Sequence[SpotifyAlbumCandidate],
     track_hints: Sequence[SpotifyTrackCandidate],
 ) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]:
-    by_id: dict[str, list[SpotifyAlbumCandidate]] = {}
-    for album in albums:
-        if album.album_id:
-            by_id.setdefault(album.album_id, []).append(album)
+    by_id = _album_observations_by_id(albums)
     matching_albums = [
         album for album in albums if normalize_recording_evidence_text(album.name) in {"", album_title}
     ]
@@ -483,12 +531,7 @@ def _pressing_album_candidates(
             for album in variants
         ):
             continue
-        metadata = {
-            (normalize_recording_evidence_text(album.name), _ordered_credit_keys(album.artists), album.total_tracks,
-             album.uri)
-            for album in variants
-        }
-        if len(metadata) != 1:
+        if _album_observations_conflict(variants):
             return (), "Spotify returned conflicting metadata for one album ID"
         album = variants[0]
         if (

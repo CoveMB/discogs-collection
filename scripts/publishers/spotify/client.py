@@ -315,7 +315,7 @@ class SpotifyClient:
         return SpotifyTrackSearchPage(candidates, total, next_offset)
 
     def get_track_observation(self, access_token: str, track_id: str) -> SpotifyTrackCandidate:
-        if not track_id.isascii() or not track_id.isalnum():
+        if not spotify_id_is_valid(track_id):
             raise ValueError("Spotify track ID is invalid")
         response = self.request_with_rate_limit_retries(
             HttpRequest("GET", f"{SPOTIFY_API_ROOT}/tracks/{track_id}", spotify_json_headers(access_token)),
@@ -772,10 +772,14 @@ def track_search_metadata_is_complete(candidates: tuple[SpotifyTrackCandidate, .
     )
 
 
+def spotify_id_is_valid(identifier: object) -> bool:
+    return isinstance(identifier, str) and identifier.isascii() and identifier.isalnum()
+
+
 def spotify_response_identity_is_valid(item: Mapping[str, object], entity: str) -> bool:
     identifier = item.get("id")
     return (
-        isinstance(identifier, str) and identifier.isascii() and identifier.isalnum()
+        spotify_id_is_valid(identifier)
         and item.get("uri") == f"spotify:{entity}:{identifier}"
     )
 
@@ -786,7 +790,8 @@ def track_item_identity_and_playability_are_valid(item: object) -> bool:
     uri = item.get("uri")
     playability = item.get("is_playable")
     return (
-        isinstance(uri, str) and spotify_track_uri_is_structurally_valid(uri)
+        isinstance(uri, str) and uri.startswith("spotify:track:")
+        and spotify_id_is_valid(uri.removeprefix("spotify:track:"))
         and ("id" not in item or spotify_response_identity_is_valid(item, "track"))
         and (playability is None or isinstance(playability, bool))
     )
@@ -935,8 +940,8 @@ def album_track_item_has_valid_metadata(item: object) -> bool:
 def parse_artist_credits(artists: object) -> tuple[tuple[str, ...], bool]:
     artist_entries = artists if isinstance(artists, list) else ()
     raw_names = tuple(artist.get("name") if isinstance(artist, dict) else None for artist in artist_entries)
-    names = tuple(name for raw_name in raw_names if (name := clean_cell(raw_name)))
-    complete = bool(raw_names) and all(isinstance(raw_name, str) and raw_name.strip() for raw_name in raw_names)
+    names = tuple(name for raw_name in raw_names if isinstance(raw_name, str) and (name := raw_name.strip()))
+    complete = bool(names) and len(names) == len(raw_names)
     return names, complete
 
 

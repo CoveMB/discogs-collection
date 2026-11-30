@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from publishers.spotify.request_control import SpotifyRequestControl
     from publishers.spotify.session import SpotifySession
 
-from publishers.spotify.matching import PlaylistTrack, SpotifyRecordingMetadata, SpotifyTrackCandidate, TrackMatchDecision
+from publishers.spotify.matching import (
+    PlaylistTrack, SpotifyRecordingMetadata, SpotifyTrackCandidate, TrackMatchDecision, normalize_spotify_isrc,
+)
 
 
 DEFAULT_MAX_NEW_SEARCHES_PER_RUN = 500
@@ -137,14 +139,23 @@ class SpotifyReleaseProof:
     def recognizes_hints(self, hints: tuple[SpotifyTrackCandidate, ...]) -> bool:
         # An ordinary neighbor can add its own verified listing URI to disk during a capped pass.
         # A newly seen edition, conflicting label, or unavailable track requires fresh discovery.
-        known = (*self.original_hints, *self.album.confirmed_listing)
-        return all(any(
-            hint.uri == other.uri and hint.recording_metadata() == other.recording_metadata()
-            and hint.has_complete_recording_metadata == other.has_complete_recording_metadata
-            and (hint.is_playable is False) == (other.is_playable is False)
-            and (not hint.isrc or not other.isrc or hint.isrc == other.isrc)
-            for other in known
-        ) for hint in hints)
+        confirmed = tuple(row.candidate for row in self.confirmed_rows.values() if row.candidate is not None)
+        known = (*self.original_hints, *self.album.confirmed_listing, *confirmed)
+        for hint in hints:
+            observations = tuple(other for other in known if hint.uri == other.uri)
+            if not any(
+                hint.recording_metadata() == other.recording_metadata()
+                and hint.has_complete_recording_metadata == other.has_complete_recording_metadata
+                and (hint.is_playable is False) == (other.is_playable is False)
+                for other in observations
+            ):
+                return False
+            code = normalize_spotify_isrc(hint.isrc)
+            if code and any(
+                (known_code := normalize_spotify_isrc(other.isrc)) and known_code != code for other in observations
+            ):
+                return False
+        return True
 
 
 @dataclass

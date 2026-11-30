@@ -14,10 +14,11 @@ from .test_publish_playlist import (
     playlist_track, publish_spotify_playlists, write_playlist_master,
 )
 from publishers.spotify.match_cache import (
-    load_spotify_track_match_cache, record_cached_recording_conflict, save_spotify_track_match_cache,
+    MATCHER_VERSION, cache_track_match, load_spotify_track_match_cache, record_cached_recording_conflict,
+    save_spotify_track_match_cache,
     spotify_track_match_key,
 )
-from publishers.spotify.matching import MANUAL_URI_ONLY_MATCH_STRATEGY
+from publishers.spotify.matching import MANUAL_URI_ONLY_MATCH_STRATEGY, TrackMatchDecision
 from publishers.spotify.client import HttpResponse, SpotifyClient, parse_playlist_item_track
 from publishers.spotify.release_matching import resolve_release_with_album
 
@@ -142,6 +143,22 @@ class SpotifyReleaseRepairTests(unittest.TestCase):
         record = load_spotify_track_match_cache(self.cache)[spotify_track_match_key(rows[2])]
         self.assertEqual(record["spelling_coverage"], "scoped_album")
 
+    def test_strict_spelling_position_reopens_current_cache_miss_despite_ordinary_alignment(self):
+        rows, hits, client, lookup = pressing()
+        client.broad_albums = (client.album,)
+        target, hit = rows[2], hits[2]
+        records = {}
+        cache_track_match(records, TrackMatchDecision(
+            target, "ambiguous", "", "Previous searches could not confirm a spelling match",
+            review_candidates=(hit,),
+        ))
+        save_spotify_track_match_cache(self.cache, records)
+
+        result = self.publish(rows, client, lookup)
+
+        self.assertEqual((result.decisions[2].status, result.decisions[2].spotify_uri), ("would_add", hit.uri))
+        self.assertEqual([query for _, query, _ in client.searches], list(build_spotify_track_search_queries(target)))
+
     def test_spelling_requires_two_complete_queries_and_consistent_broad_observations(self):
         rows, hits, client, lookup = pressing()
         queries = build_spotify_track_search_queries(rows[2])
@@ -174,7 +191,8 @@ class SpotifyReleaseRepairTests(unittest.TestCase):
         def observation(artist):
             return parse_playlist_item_track(dict(uri=hit.uri, name=hit.name, album={"name": hit.album_name},
                                                   artists=[{"name": artist}, {}]))
-        for artists, status in ((("North",), "already_present"), (("North", "Different"), "ambiguous")):
+        for artists, status in ((("North",), "already_present"), (("North", 42), "already_present"),
+                                (("North", "42"), "ambiguous"), (("North", "Different"), "ambiguous")):
             with self.subTest(artists=artists):
                 client.playlist_items_by_id["target"] = [observation(artist) for artist in artists]
                 self.assertEqual(self.publish(rows, client, lookup).decisions[0].status, status)
@@ -267,6 +285,50 @@ class SpotifyReleaseRepairTests(unittest.TestCase):
         second = self.publish((*rows, extra), client, lookup, **options)
         self.assertEqual((second.stop_reason, second.decisions[0].status), ("complete", "already_present"))
         self.assertEqual(len(client.album_searches), before)
+
+    def test_capped_pass_counts_new_spelling_confirmation_and_excludes_replay(self):
+        rows, hits, client, lookup = pressing()
+        rows = (*rows[:5], replace(rows[5], track_name="Gláss City", spotify_search_query="Vale Gláss City Estuary"), rows[6])
+        lookup = replace(lookup, tracks=(*lookup.tracks[:5], replace(lookup.tracks[5], title=rows[5].track_name), lookup.tracks[6]))
+        client.candidates_by_query.update({q: (hits[5],) for q in build_spotify_track_search_queries(rows[5])})
+        separator = playlist_track("Repairs", "202", "Other Single", "Separator", "Solo")
+        last = playlist_track("Repairs", "203", "Final Single", "Last Row", "Solo")
+        records = {}
+        for index, (row, hit) in enumerate(zip(rows, hits), 1):
+            if index not in {3, 6}:
+                cache_track_match(records, TrackMatchDecision(row, "matched", hit.uri, "Previously matched", hit))
+        for row in (separator, last):
+            hit = SpotifyTrackCandidate(f"spotify:track:cut{row.release_id}", row.track_name, ("Solo",), row.album_name)
+            cache_track_match(records, TrackMatchDecision(row, "matched", hit.uri, "Previously matched", hit))
+        save_spotify_track_match_cache(self.cache, records)
+        source = (*rows[:3], separator, *rows[3:], last)
+        options = dict(invocation=SpotifyPublishInvocation(SpotifyRequestControl()), completed_album_attempts=set(),
+                       max_new_searches_per_run=1)
+        for expected_index in (2, 6):
+            partial = self.publish(source, client, lookup, **options)
+            self.assertEqual(partial.stop_reason, "search_budget")
+            self.assertEqual(partial.decisions[expected_index].match_source, "search")
+            self.assertEqual(partial.decisions[expected_index].status, "would_add")
+            self.assertTrue(partial.resume_progress_made)
+        complete = self.publish(source, client, lookup, **options)
+        self.assertEqual((complete.stop_reason, complete.search_count, complete.resume_progress_made), ("complete", 0, False))
+
+    def test_changed_isrc_on_existing_album_hint_rechecks_release_proof(self):
+        rows, hits, client, lookup = pressing()
+        old_hit = replace(hits[0], isrc="USABC2600999")
+        records = {}
+        cache_track_match(records, TrackMatchDecision(rows[0], "ambiguous", "", "Old observation", review_candidates=(old_hit,)))
+        records[spotify_track_match_key(rows[0])]["matcher_version"] = MATCHER_VERSION - 1
+        save_spotify_track_match_cache(self.cache, records)
+        options = dict(invocation=SpotifyPublishInvocation(SpotifyRequestControl()), completed_album_attempts=set(),
+                       max_new_searches_per_run=1)
+
+        first = self.publish(rows, client, lookup, **options)
+        self.assertEqual(first.decisions[0].spotify_uri, hits[0].uri)
+        self.assertEqual(len(client.album_searches), 2)
+        self.publish(rows, client, lookup, **options)
+
+        self.assertEqual(len(client.album_searches), 4)
 
     def test_cold_capped_spelling_reuses_its_album_and_two_structured_searches(self):
         rows, hits, client, lookup = pressing()

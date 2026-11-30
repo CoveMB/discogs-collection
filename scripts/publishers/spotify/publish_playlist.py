@@ -863,14 +863,14 @@ def publish_spotify_playlists(
                     strict_spelling_positions = release_matches.spellings.get(track_binding, ())
                     release_proof = release_matches.proofs.get(track.release_id)
                     confirmed = release_proof.confirmed_rows.get(track_binding) if release_proof else None
-                    if confirmed is not None and not cached_match_is_protected:
-                        album_decision = replace(confirmed, track=track)
-                    elif strict_spelling_positions and not cached_match_is_protected and cached_match and cached_match.decision.status != MATCHED:
-                        cached_match = None
                     if cached_match is None and not refresh_match_cache and aligned_album_positions:
                         cached_match = cached_track_match(
                             track, match_cache, seen_at=timestamp, aligned_album_positions=aligned_album_positions,
                         )
+                    if confirmed is not None and not cached_match_is_protected:
+                        album_decision = replace(confirmed, track=track)
+                    elif strict_spelling_positions and not cached_match_is_protected and cached_match and cached_match.decision.status != MATCHED:
+                        cached_match = None
                     cached_review_query = (
                         build_base_title_version_review_query(cached_match.decision)
                         if cached_match is not None and album_decision is None
@@ -970,10 +970,11 @@ def publish_spotify_playlists(
                             match_source = MATCH_SOURCE_SEARCH
                         if decision.match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY and confirmed is None:
                             decision = confirm_joined_album_track(decision, spotify_client, access_token)
-                        if release_proof is not None and decision.status == MATCHED and (
+                        if release_proof is not None and confirmed is None and decision.status == MATCHED and (
                             decision.match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY or decision.spelling_coverage == "scoped_album"
                         ):
                             release_proof.confirmed_rows[track_binding] = decision
+                            resume_progress_made |= invocation is not None
                         if match_source == MATCH_SOURCE_SEARCH and (decision.status == UNMATCHED or (
                             decision.status == AMBIGUOUS and decision.match_strategy == CATALOGUE_SPELLING_STRATEGY
                         )):
