@@ -10,10 +10,13 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from discogs_tracklists import ReleaseTracklistLookup
     from publishers.spotify.client import SpotifyPlaylistItem
+    from publishers.spotify.release_matching import SpotifyReleaseAlbumMatchResult
     from publishers.spotify.request_control import SpotifyRequestControl
     from publishers.spotify.session import SpotifySession
 
-from publishers.spotify.matching import PlaylistTrack, SpotifyTrackCandidate, TrackMatchDecision
+from publishers.spotify.matching import (
+    PlaylistTrack, SpotifyRecordingMetadata, SpotifyTrackCandidate, TrackMatchDecision, normalize_spotify_isrc,
+)
 
 
 DEFAULT_MAX_NEW_SEARCHES_PER_RUN = 500
@@ -41,6 +44,13 @@ class SpotifyAlbumAttemptKey:
     search_limit: int
     matcher_version: int
     source_tracklist: ReleaseTracklistLookup | None = None
+    hint_metadata: tuple[tuple[bool, SpotifyRecordingMetadata], ...] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # SpotifyTrackCandidate intentionally omits these observations from normal equality.
+        object.__setattr__(self, "hint_metadata", tuple(
+            (hit.has_complete_recording_metadata, hit.recording_metadata()) for hit in self.fallback_track_candidates
+        ))
 
 
 @dataclass(frozen=True)
@@ -69,6 +79,7 @@ class FinalPlaylistItem:
     album_name: str
     source_track: PlaylistTrack | None = None
     manual_uri_only: bool = False
+    artist_credits_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -120,6 +131,34 @@ class SpotifyPublishSummary:
 
 
 @dataclass
+class SpotifyReleaseProof:
+    album: SpotifyReleaseAlbumMatchResult
+    original_hints: tuple[SpotifyTrackCandidate, ...]
+    confirmed_rows: dict[tuple[str, ...], TrackMatchDecision] = field(default_factory=dict)
+
+    def recognizes_hints(self, hints: tuple[SpotifyTrackCandidate, ...]) -> bool:
+        # An ordinary neighbor can add its own verified listing URI to disk during a capped pass.
+        # A newly seen edition, conflicting label, or unavailable track requires fresh discovery.
+        confirmed = tuple(row.candidate for row in self.confirmed_rows.values() if row.candidate is not None)
+        known = (*self.original_hints, *self.album.confirmed_listing, *confirmed)
+        for hint in hints:
+            observations = tuple(other for other in known if hint.uri == other.uri)
+            if not any(
+                hint.recording_metadata() == other.recording_metadata()
+                and hint.has_complete_recording_metadata == other.has_complete_recording_metadata
+                and (hint.is_playable is False) == (other.is_playable is False)
+                for other in observations
+            ):
+                return False
+            code = normalize_spotify_isrc(hint.isrc)
+            if code and any(
+                (known_code := normalize_spotify_isrc(other.isrc)) and known_code != code for other in observations
+            ):
+                return False
+        return True
+
+
+@dataclass
 class SpotifyPublishInvocation:
     """Invocation-owned report/account state; contains no retry policy."""
 
@@ -131,6 +170,7 @@ class SpotifyPublishInvocation:
     completed_aligned_album_positions: dict[
         SpotifyAlbumAttemptKey, tuple[tuple[PlaylistTrack, SpotifyTrackCandidate], ...],
     ] = field(default_factory=dict)
+    release_proofs: dict[SpotifyAlbumAttemptKey, SpotifyReleaseProof] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

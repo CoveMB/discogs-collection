@@ -9,7 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
 from publishers.spotify.matching import (
@@ -64,6 +64,7 @@ class SpotifyPlaylistItem:
     album_name: str
     added_at: str = ""
     position: int = 0
+    artist_credits_complete: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,10 @@ class AccessTokenProvider(Protocol):
 
 class SpotifyAlbumLookupError(SpotifyApiError):
     pass
+
+
+class SpotifyTrackNotFoundError(SpotifyApiError):
+    """Spotify has no track detail for the requested ID."""
 
 
 class SpotifyRateLimitDeferredError(SpotifyApiError):
@@ -157,6 +162,18 @@ class SpotifyTrackCoverageClient(Protocol):
     def search_tracks_with_coverage(
         self, access_token: str, query: str, limit: int,
     ) -> tuple[tuple[SpotifyTrackCandidate, ...], bool]: ...
+
+
+@runtime_checkable
+class SpotifyTrackPageEvidenceClient(Protocol):
+    def search_tracks_with_page_evidence(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyTrackCandidate, ...], str]: ...
+
+
+@runtime_checkable
+class SpotifyTrackObservationClient(Protocol):
+    def get_track_observation(self, access_token: str, track_id: str) -> SpotifyTrackCandidate: ...
 
 
 class SpotifyPlaylistReadClient(Protocol):
@@ -224,22 +241,39 @@ class SpotifyClient:
     def search_tracks_with_coverage(
         self, access_token: str, query: str, limit: int = 10,
     ) -> tuple[tuple[SpotifyTrackCandidate, ...], bool]:
-        response = self.search_tracks_response(access_token, query, limit)
+        page, items = self._read_track_search_page(access_token, query, limit)
+        candidates = parse_search_track_items(items)
+        total = page.get("total")
+        complete = (
+            type(total) is int and total == len(items) and total <= limit
+            and type(page.get("offset")) is int and page["offset"] == 0
+            and "next" in page and page["next"] is None
+            and track_search_metadata_is_complete(candidates, len(items))
+        )
+        return candidates, complete
+
+    def search_tracks_with_page_evidence(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyTrackCandidate, ...], str]:
+        """Distinguish a complete first page, valid pagination, and incomplete evidence."""
+        page, items = self._read_track_search_page(access_token, query, limit)
+        candidates = parse_search_track_items(items)
+        if not track_search_metadata_is_complete(candidates, len(items)) or not all(
+            track_item_identity_and_playability_are_valid(item) for item in items
+        ):
+            return candidates, "invalid"
+        return candidates, spotify_page_evidence(page, limit=limit, offset=0, item_count=len(items))
+
+    def _read_track_search_page(
+        self, access_token: str, query: str, limit: int, offset: int = 0,
+    ) -> tuple[Mapping[str, object], list[object]]:
+        response = self.search_tracks_response(access_token, query, limit, offset=offset)
         if response.status != 200:
             raise SpotifyApiError(f"Spotify search failed with status {response.status}: {response.body}")
         page = search_track_page_object(response.body)
         items = page["items"]
         assert isinstance(items, list)
-        candidates = parse_search_track_items(items)
-        total = page.get("total")
-        complete = (
-            type(total) is int and total == len(items) == len(candidates) and total <= limit
-            and type(page.get("offset")) is int and page["offset"] == 0
-            and "next" in page and page["next"] is None
-            and all(candidate.has_complete_recording_metadata and spotify_track_uri_is_structurally_valid(candidate.uri)
-                    for candidate in candidates)
-        )
-        return candidates, complete
+        return page, items
 
     def search_tracks_response(
         self, access_token: str, query: str, limit: int = 10, *, offset: int = 0,
@@ -264,47 +298,31 @@ class SpotifyClient:
         return self.request_with_rate_limit_retries(request, operation_name="spotify_search")
 
     def search_track_page(self, access_token: str, query: str, limit: int, offset: int) -> SpotifyTrackSearchPage:
-        response = self.search_tracks_response(access_token, query, limit, offset=offset)
-        if response.status != 200:
-            raise SpotifyApiError(f"Spotify search failed with status {response.status}: {response.body}")
-        tracks = search_track_page_object(response.body)
-        items = tracks["items"]
-        assert isinstance(items, list)
-        total = tracks.get("total")
-        next_url = tracks.get("next")
-        if (
-            type(total) is not int or total < 0 or type(tracks.get("offset")) is not int
-            or tracks["offset"] != offset or type(tracks.get("limit")) is not int or tracks["limit"] != limit
-            or len(items) > limit or "next" not in tracks or (not items and (offset or next_url is not None))
-        ):
+        page, items = self._read_track_search_page(access_token, query, limit, offset)
+        total = spotify_page_total(page, limit=limit, offset=offset, item_count=len(items))
+        if total is None:
             raise SpotifyApiError("Spotify returned inconsistent track search pagination")
+        next_url = page["next"]
         next_offset = None
         if next_url is not None:
-            if not isinstance(next_url, str):
-                raise SpotifyApiError("Spotify returned an invalid next track search offset")
             # Use only the offset from the link. Requests keep the original query and endpoint.
             next_offset = offset + len(items)
-            try:
-                parameters = urllib.parse.parse_qs(urllib.parse.urlsplit(next_url).query, keep_blank_values=True)
-            except ValueError as error:
-                raise SpotifyApiError("Spotify returned an invalid next track search offset") from error
-            if parameters.get("offset") != [str(next_offset)] or next_offset > 1000:
+            if next_offset > 1000 or not spotify_next_offset_matches(next_url, next_offset):
                 raise SpotifyApiError("Spotify returned an invalid next track search offset")
         candidates = parse_search_track_items(items)
-        if len(candidates) != len(items) or any(
-            not candidate.has_complete_recording_metadata or not spotify_track_uri_is_structurally_valid(candidate.uri)
-            for candidate in candidates
-        ):
+        if not track_search_metadata_is_complete(candidates, len(items)):
             raise SpotifyApiError("Spotify returned incomplete track search metadata")
         return SpotifyTrackSearchPage(candidates, total, next_offset)
 
     def get_track_observation(self, access_token: str, track_id: str) -> SpotifyTrackCandidate:
-        if not track_id.isascii() or not track_id.isalnum():
+        if not spotify_id_is_valid(track_id):
             raise ValueError("Spotify track ID is invalid")
         response = self.request_with_rate_limit_retries(
             HttpRequest("GET", f"{SPOTIFY_API_ROOT}/tracks/{track_id}", spotify_json_headers(access_token)),
             operation_name="spotify_track",
         )
+        if response.status == 404:
+            raise SpotifyTrackNotFoundError("Spotify track lookup returned status 404")
         if response.status != 200:
             raise SpotifyApiError(f"Spotify track lookup failed with status {response.status}")
         try:
@@ -313,10 +331,18 @@ class SpotifyClient:
             raise SpotifyApiError("Spotify track lookup returned invalid JSON") from error
         hits = parse_search_track_items((payload,))
         if (
-            not hits or not hits[0].has_complete_recording_metadata
-            or hits[0].uri != f"spotify:track:{track_id}" or payload.get("id") != track_id
+            not isinstance(payload, dict) or not hits or not hits[0].has_complete_recording_metadata
+            or not track_item_identity_and_playability_are_valid(payload) or "id" not in payload
         ):
             raise SpotifyApiError("Spotify track lookup returned incomplete or different track evidence")
+        if payload["id"] != track_id:
+            linked_from = payload.get("linked_from")
+            requested_uri = f"spotify:track:{track_id}"
+            if (
+                not isinstance(linked_from, dict) or linked_from.get("id") != track_id
+                or linked_from.get("uri", requested_uri) != requested_uri
+            ):
+                raise SpotifyApiError("Spotify track lookup returned incomplete or different track evidence")
         return hits[0]
 
     def search_albums(
@@ -325,6 +351,18 @@ class SpotifyClient:
         query: str,
         limit: int = 10,
     ) -> tuple[SpotifyAlbumCandidate, ...]:
+        candidates, _ = self.search_albums_with_coverage(access_token, query, limit)
+        return tuple(candidate for candidate in candidates if candidate.album_id and candidate.name)
+
+    def search_albums_with_coverage(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], bool]:
+        candidates, evidence = self.search_albums_with_page_evidence(access_token, query, limit)
+        return candidates, evidence == "complete"
+
+    def search_albums_with_page_evidence(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]:
         if limit < 1 or limit > 10:
             raise ValueError("Spotify search limit must be between 1 and 10")
         params = urllib.parse.urlencode(
@@ -347,16 +385,30 @@ class SpotifyClient:
             raise SpotifyAlbumLookupError(
                 f"Spotify album search failed with status {response.status}: {response.body}"
             )
-        return parse_search_album_candidates(response.body)
+        page = search_album_page_object(response.body)
+        items = page.get("items")
+        candidates = parse_search_album_items(items, include_partial=True)
+        if (not isinstance(items, list) or len(candidates) != len(items)
+                or not all(candidate.has_complete_album_metadata for candidate in candidates)):
+            return candidates, "invalid"
+        return candidates, spotify_page_evidence(page, limit=limit, offset=0, item_count=len(items))
 
     def get_album_tracks(
         self,
         access_token: str,
         album_id: str,
     ) -> tuple[SpotifyAlbumTrack, ...]:
+        return self.get_album_tracks_with_coverage(access_token, album_id)[0]
+
+    def get_album_tracks_with_coverage(
+        self, access_token: str, album_id: str,
+    ) -> tuple[tuple[SpotifyAlbumTrack, ...], bool]:
+        """Read ordered tracks and record whether their pages account for the entire listing."""
         album_tracks: list[SpotifyAlbumTrack] = []
         limit = 50
         offset = 0
+        first_total: object = None
+        complete = True
         while True:
             params = urllib.parse.urlencode({"limit": str(limit), "offset": str(offset)})
             request = HttpRequest(
@@ -376,10 +428,23 @@ class SpotifyClient:
                     f"Spotify album tracks failed with status {response.status}: {response.body}"
                 )
             payload = json.loads(response.body or "{}")
-            album_tracks.extend(parse_album_track_page(payload))
-            if not isinstance(payload, dict) or not payload.get("next"):
-                return tuple(album_tracks)
-            offset += limit
+            page = payload if isinstance(payload, dict) else {}
+            tracks = parse_album_track_page(page)
+            album_tracks.extend(tracks)
+            items = page.get("items")
+            item_count = len(items) if isinstance(items, list) else 0
+            evidence = spotify_page_evidence(page, limit=limit, offset=offset, item_count=item_count)
+            if offset == 0:
+                first_total = page.get("total")
+            complete = (
+                complete and evidence != "invalid" and page.get("total") == first_total
+                and isinstance(items, list) and len(tracks) == item_count
+                and all(album_track_item_has_valid_metadata(item) for item in items)
+            )
+            if not page.get("next"):
+                return tuple(album_tracks), complete
+            # Retain legacy progression when a response lacks reliable pagination evidence.
+            offset += item_count if evidence == "truncated" else limit
 
     def list_current_user_playlists(self, access_token: str) -> tuple[SpotifyPlaylist, ...]:
         playlists: list[SpotifyPlaylist] = []
@@ -593,6 +658,8 @@ class SpotifyClient:
             rate_limit_retries += 1
 
     def validate_continuous_response(self, response: HttpResponse, operation_name: str) -> None:
+        if response.status == 404 and operation_name == "spotify_track":
+            return  # The caller handles a missing track as a distinct observation outcome.
         try:
             payload = json.loads(response.body)
         except (ValueError, TypeError):
@@ -665,6 +732,71 @@ def search_track_page_object(body: str) -> Mapping[str, object]:
     return tracks
 
 
+def spotify_page_total(page: Mapping[str, object], *, limit: int, offset: int, item_count: int) -> int | None:
+    total = page.get("total")
+    if (
+        type(total) is not int or total < 0 or type(page.get("offset")) is not int
+        or page["offset"] != offset or type(page.get("limit")) is not int or page["limit"] != limit
+        or item_count > limit or "next" not in page or (not item_count and (offset or page["next"] is not None))
+    ):
+        return None
+    return total
+
+
+def spotify_next_offset_matches(next_url: object, offset: int) -> bool:
+    if not isinstance(next_url, str):
+        return False
+    try:
+        parameters = urllib.parse.parse_qs(urllib.parse.urlsplit(next_url).query, keep_blank_values=True)
+    except ValueError:
+        return False
+    return parameters.get("offset") == [str(offset)]
+
+
+def spotify_page_evidence(page: Mapping[str, object], *, limit: int, offset: int, item_count: int) -> str:
+    total = spotify_page_total(page, limit=limit, offset=offset, item_count=item_count)
+    if total is None:
+        return "invalid"
+    end = offset + item_count
+    if end == total and page["next"] is None:
+        return "complete"
+    if end < total and spotify_next_offset_matches(page["next"], end):
+        return "truncated"
+    return "invalid"
+
+
+def track_search_metadata_is_complete(candidates: tuple[SpotifyTrackCandidate, ...], item_count: int) -> bool:
+    return len(candidates) == item_count and all(
+        candidate.has_complete_recording_metadata and spotify_track_uri_is_structurally_valid(candidate.uri)
+        for candidate in candidates
+    )
+
+
+def spotify_id_is_valid(identifier: object) -> bool:
+    return isinstance(identifier, str) and identifier.isascii() and identifier.isalnum()
+
+
+def spotify_response_identity_is_valid(item: Mapping[str, object], entity: str) -> bool:
+    identifier = item.get("id")
+    return (
+        spotify_id_is_valid(identifier)
+        and item.get("uri") == f"spotify:{entity}:{identifier}"
+    )
+
+
+def track_item_identity_and_playability_are_valid(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    uri = item.get("uri")
+    playability = item.get("is_playable")
+    return (
+        isinstance(uri, str) and uri.startswith("spotify:track:")
+        and spotify_id_is_valid(uri.removeprefix("spotify:track:"))
+        and ("id" not in item or spotify_response_identity_is_valid(item, "track"))
+        and (playability is None or isinstance(playability, bool))
+    )
+
+
 def spotify_track_is_unavailable(item: Mapping[str, object]) -> bool:
     album = item.get("album")
     return (
@@ -719,37 +851,55 @@ def parse_search_track_items(items: Iterable[object]) -> tuple[SpotifyTrackCandi
     return tuple(candidates)
 
 
-def parse_search_album_candidates(body: str) -> tuple[SpotifyAlbumCandidate, ...]:
+def search_album_page_object(body: str) -> Mapping[str, object]:
     payload = json.loads(body or "{}")
-    albums = payload.get("albums", {}) if isinstance(payload, dict) else {}
-    items = albums.get("items", []) if isinstance(albums, dict) else []
+    albums = payload.get("albums") if isinstance(payload, dict) else None
+    return albums if isinstance(albums, dict) else {}
+
+
+def parse_search_album_candidates(body: str) -> tuple[SpotifyAlbumCandidate, ...]:
+    return parse_search_album_items(search_album_page_object(body).get("items", []))
+
+
+def parse_search_album_items(items: object, *, include_partial: bool = False) -> tuple[SpotifyAlbumCandidate, ...]:
+    if not isinstance(items, Iterable):
+        raise SpotifyAlbumLookupError("Spotify returned malformed album search items")
     candidates: list[SpotifyAlbumCandidate] = []
     for item in items:
         if not isinstance(item, dict):
             continue
         album_id = clean_cell(item.get("id"))
         name = clean_cell(item.get("name"))
-        artists = item.get("artists", [])
-        artist_names = tuple(
-            clean_cell(artist.get("name"))
-            for artist in artists
-            if isinstance(artist, dict) and clean_cell(artist.get("name"))
-        )
-        if album_id and name:
-            candidates.append(
-                SpotifyAlbumCandidate(
-                    album_id=album_id,
-                    uri=clean_cell(item.get("uri")),
-                    name=name,
-                    artists=artist_names,
-                    total_tracks=non_negative_int(item.get("total_tracks")),
-                )
+        if not (album_id and name) and not (include_partial and (album_id or name)):
+            continue
+        artist_names, artist_credits_complete = parse_artist_credits(item.get("artists"))
+        candidates.append(
+            SpotifyAlbumCandidate(
+                album_id=album_id,
+                uri=clean_cell(item.get("uri")),
+                name=name,
+                artists=artist_names,
+                total_tracks=non_negative_int(item.get("total_tracks")),
+                artist_credits_complete=artist_credits_complete,
+                has_complete_album_metadata=album_search_item_has_valid_metadata(item),
             )
+        )
     return tuple(candidates)
+
+
+def album_search_item_has_valid_metadata(item: Mapping[str, object]) -> bool:
+    name = item.get("name")
+    total_tracks = item.get("total_tracks")
+    return (
+        spotify_response_identity_is_valid(item, "album") and isinstance(name, str) and bool(name.strip())
+        and type(total_tracks) is int and total_tracks >= 0
+    )
 
 
 def parse_album_track_page(payload: object) -> tuple[SpotifyAlbumTrack, ...]:
     items = payload.get("items", []) if isinstance(payload, dict) else []
+    if not isinstance(items, list):
+        raise SpotifyAlbumLookupError("Spotify returned malformed album track items")
     tracks: list[SpotifyAlbumTrack] = []
     for item in items:
         if not isinstance(item, dict):
@@ -758,15 +908,7 @@ def parse_album_track_page(payload: object) -> tuple[SpotifyAlbumTrack, ...]:
         name = clean_cell(item.get("name"))
         if not uri or not name:
             continue
-        artists = item.get("artists")
-        artist_entries = artists if isinstance(artists, list) else ()
-        raw_artist_names = tuple(
-            artist.get("name") if isinstance(artist, dict) else None for artist in artist_entries
-        )
-        artist_names = tuple(artist_name for raw_name in raw_artist_names if (artist_name := clean_cell(raw_name)))
-        artist_credits_complete = bool(raw_artist_names) and all(
-            isinstance(raw_name, str) and raw_name.strip() for raw_name in raw_artist_names
-        )
+        artist_names, artist_credits_complete = parse_artist_credits(item.get("artists"))
         is_playable_value = False if spotify_track_is_unavailable(item) else item.get("is_playable")
         tracks.append(
             SpotifyAlbumTrack(
@@ -784,6 +926,23 @@ def parse_album_track_page(payload: object) -> tuple[SpotifyAlbumTrack, ...]:
             )
         )
     return tuple(tracks)
+
+
+def album_track_item_has_valid_metadata(item: object) -> bool:
+    if not isinstance(item, dict) or not track_item_identity_and_playability_are_valid(item):
+        return False
+    name = item.get("name")
+    return isinstance(name, str) and bool(name.strip()) and all(
+        type(number) is int and number > 0 for number in (item.get("disc_number"), item.get("track_number"))
+    )
+
+
+def parse_artist_credits(artists: object) -> tuple[tuple[str, ...], bool]:
+    artist_entries = artists if isinstance(artists, list) else ()
+    raw_names = tuple(artist.get("name") if isinstance(artist, dict) else None for artist in artist_entries)
+    names = tuple(name for raw_name in raw_names if isinstance(raw_name, str) and (name := raw_name.strip()))
+    complete = bool(names) and len(names) == len(raw_names)
+    return names, complete
 
 
 def non_negative_int(value: object) -> int:
@@ -888,11 +1047,7 @@ def parse_playlist_item_track(track: object, added_at: str = "", position: int =
     album = track.get("album", {})
     artists = track.get("artists", [])
     album_name = clean_cell(album.get("name")) if isinstance(album, dict) else ""
-    artist_names = tuple(
-        clean_cell(artist.get("name"))
-        for artist in artists
-        if isinstance(artist, dict) and clean_cell(artist.get("name"))
-    )
+    artist_names, credits_complete = parse_artist_credits(artists)
     if not uri:
         return None
     return SpotifyPlaylistItem(
@@ -902,6 +1057,7 @@ def parse_playlist_item_track(track: object, added_at: str = "", position: int =
         album_name=album_name,
         added_at=added_at,
         position=position,
+        artist_credits_complete=credits_complete,
     )
 
 

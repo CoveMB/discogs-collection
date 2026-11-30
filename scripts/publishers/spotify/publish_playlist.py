@@ -7,7 +7,7 @@ import argparse
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -33,6 +33,9 @@ from publishers.spotify.client import (  # noqa: E402
     SpotifyTrackSearchClient,
     SpotifyTrackPageClient,
     SpotifyTrackCoverageClient,
+    SpotifyTrackNotFoundError,
+    SpotifyTrackObservationClient,
+    SpotifyTrackPageEvidenceClient,
 )
 from publishers.spotify.env import DEFAULT_ENV_PATH, DEFAULT_TOKEN_CACHE_PATH, load_spotify_settings  # noqa: E402
 from publishers.spotify.request_control import SpotifyRequestControl, normalize_request_interval_seconds  # noqa: E402
@@ -48,6 +51,7 @@ from publishers.spotify.match_cache import (  # noqa: E402
     record_album_recovery_attempt,
     record_cached_recording_conflict,
     record_cached_version_title_review,
+    release_match_needs_live_proof,
     save_spotify_track_match_cache,
     source_track_binding,
     track_match_cache_entry,
@@ -57,6 +61,7 @@ from publishers.spotify.matching import (  # noqa: E402
     ALPHANUMERIC_SPACING_MATCH_STRATEGY,
     AMBIGUOUS,
     CATALOGUE_RECORDING_STRATEGIES,
+    CATALOGUE_SPELLING_STRATEGY,
     COMPOSER_PREFIX_STRATEGY,
     EXACT_TITLE_RECORDING_STRATEGY,
     CONSTRAINED_TYPO_MATCH_REASON_PREFIX,
@@ -80,6 +85,7 @@ from publishers.spotify.matching import (  # noqa: E402
     build_base_title_version_review_query,
     build_spotify_track_search_queries,
     candidate_matches_track,
+    catalogue_spelling_strategy,
     choose_best_track_match,
     complete_version_title_review,
     exact_title_and_full_credits,
@@ -144,10 +150,12 @@ from publishers.spotify.publish_types import (  # noqa: E402
     SpotifyPublishSummary,
     SpotifyPublishInvocation,
     SpotifyAlbumAttemptKey,
+    SpotifyReleaseProof,
     SpotifyTrackSearchResult,
 )
 from publishers.spotify.release_matching import (  # noqa: E402
     ALBUM_EXACT_TRACK_MATCH_REASON,
+    ALBUM_JOINED_CREDIT_MATCH_STRATEGY,
     ALBUM_POSITION_MATCH_REASON,
     SpotifyAlbumLookupClient,
     album_candidates_from_track_candidates,
@@ -353,6 +361,7 @@ def search_spotify_track(
     fail_on_api_error: bool = False,
     *,
     aligned_album_positions: Sequence[SpotifyTrackCandidate] = (),
+    strict_spelling_positions: Sequence[SpotifyTrackCandidate] = (),
     on_search: Callable[[], None] | None = None,
 ) -> SpotifyTrackSearchResult:
     search_queries = build_spotify_track_search_queries(track)
@@ -365,6 +374,9 @@ def search_spotify_track(
     ordinary_complete = True
     scoped_complete = True
     scoped_uris: set[str] = set()
+    spelling_queries: dict[str, set[str]] = {}
+    valid_spelling_pages = True
+    page_client = spotify_client if strict_spelling_positions and isinstance(spotify_client, SpotifyTrackPageEvidenceClient) else None
     cross_release_tie: TrackMatchDecision | None = None
 
     for query in search_queries:
@@ -373,8 +385,22 @@ def search_spotify_track(
         if on_search is not None:
             on_search()
         try:
-            if isinstance(spotify_client, SpotifyTrackCoverageClient):
-                query_candidates, complete = spotify_client.search_tracks_with_coverage(access_token, query, search_limit)
+            if page_client is not None or isinstance(spotify_client, SpotifyTrackCoverageClient):
+                if page_client is not None:
+                    query_candidates, coverage = page_client.search_tracks_with_page_evidence(access_token, query, search_limit)
+                    complete = coverage == "complete"
+                    valid_spelling_pages = valid_spelling_pages and (complete or (
+                        not query.startswith('track:"') and coverage == "truncated"
+                    ))
+                    if complete and query.startswith('track:"'):
+                        spelling_queries[query] = {
+                            hit.uri for hit in query_candidates
+                            if catalogue_spelling_strategy(track.track_name, source_credit_names(track.artist_name), hit)
+                            or exact_title_and_full_credits(track, hit)
+                        }
+                else:
+                    assert isinstance(spotify_client, SpotifyTrackCoverageClient)
+                    query_candidates, complete = spotify_client.search_tracks_with_coverage(access_token, query, search_limit)
                 ordinary_complete = ordinary_complete and complete
                 if query.startswith('track:"'):
                     scoped_complete = scoped_complete and complete
@@ -438,7 +464,8 @@ def search_spotify_track(
     else:
         decision = choose_best_track_match(
             track, tuple(candidates), queries, allow_constrained_typo_fallback=False, allow_version_substitute=False,
-            search_observations=observed_candidates, aligned_album_positions=aligned_album_positions,
+            search_observations=observed_candidates,
+            aligned_album_positions=(*aligned_album_positions, *(strict_spelling_positions if page_client else ())),
         )
     if decision.status == UNMATCHED and isinstance(spotify_client, SpotifyTrackPageClient):
         title_query = " ".join(track.track_name.split())
@@ -462,12 +489,28 @@ def search_spotify_track(
         decision.match_strategy in CATALOGUE_RECORDING_STRATEGIES | {REPEATED_PERFORMER_CREDIT_STRATEGY}
     ):
         composer = decision.match_strategy == COMPOSER_PREFIX_STRATEGY
+        spelling = decision.match_strategy == CATALOGUE_SPELLING_STRATEGY
         album_covers_composer = (
             not ordinary_complete and composer and scoped_complete and decision.candidate is not None
             and decision.spotify_uri in scoped_uris
             and has_aligned_album_position(decision.candidate, aligned_album_positions)
         )
-        if not ordinary_complete and not album_covers_composer:
+        scoped_spelling = (
+            spelling and page_client is not None and valid_spelling_pages and decision.candidate is not None
+            and len(decision.review_candidates) == 1
+            and len(search_queries) >= 2 and bool(track.album_name.strip()) and bool(track.artist_name.strip())
+            and all(spelling_queries.get(query) == {decision.spotify_uri} for query in search_queries[:2])
+            and has_aligned_album_position(decision.candidate, strict_spelling_positions)
+            and all(position.is_playable is not False for position in strict_spelling_positions if position.uri == decision.spotify_uri)
+        )
+        ordinary_spelling = (spelling and ordinary_complete and decision.candidate is not None
+                             and has_aligned_album_position(decision.candidate, aligned_album_positions))
+        if spelling and (scoped_spelling or ordinary_spelling):
+            decision = replace(
+                decision, spelling_coverage="search" if ordinary_spelling else "scoped_album",
+                reason=f"{decision.reason}. The aligned source release confirms its position.",
+            )
+        elif spelling or (not ordinary_complete and not album_covers_composer):
             decision = replace(
                 decision, status=AMBIGUOUS, candidate=None, spotify_uri="",
                 reason="recovery needs review because ordinary search coverage was incomplete",
@@ -537,6 +580,103 @@ def is_query_specific_spotify_search_error(error: SpotifyApiError) -> bool:
     return "Query exceeds maximum length of 250 characters" in str(error)
 
 
+def confirm_joined_album_track(
+    decision: TrackMatchDecision, spotify_client: SpotifyTrackSearchClient, access_token: str,
+) -> TrackMatchDecision:
+    candidate = decision.candidate
+    if candidate is None:
+        raise ValueError("A joined-credit album match requires its track observation")
+    if candidate.is_playable is True:
+        return decision
+    if candidate.is_playable is None and isinstance(spotify_client, SpotifyTrackObservationClient):
+        try:
+            detail = spotify_client.get_track_observation(access_token, candidate.uri.rsplit(":", 1)[-1])
+        except SpotifyTrackNotFoundError:
+            detail = None
+        if (detail is not None and detail.is_playable is True and detail.has_complete_recording_metadata
+                and detail.uri == candidate.uri and detail.recording_metadata() == candidate.recording_metadata()):
+            return replace(decision, candidate=detail, review_candidates=(detail,))
+    return replace(decision, status=AMBIGUOUS, spotify_uri="", candidate=None, review_candidates=(candidate,),
+                   reason="The joined-credit album position was identified, but Spotify did not confirm a playable matching track.")
+
+
+@dataclass
+class ReleaseAlbumPass:
+    """Album decisions and position evidence shared by source rows in one pass."""
+
+    attempted: set[str] = field(default_factory=set)
+    decisions: dict[tuple[str, ...], TrackMatchDecision] = field(default_factory=dict)
+    aligned: dict[tuple[str, ...], list[SpotifyTrackCandidate]] = field(default_factory=dict)
+    spellings: dict[tuple[str, ...], list[SpotifyTrackCandidate]] = field(default_factory=dict)
+    proofs: dict[str, SpotifyReleaseProof] = field(default_factory=dict)
+    diagnostics: dict[str, str] = field(default_factory=dict)
+
+    def check(
+        self, rows: tuple[PlaylistTrack, ...], client: SpotifyAlbumLookupClient, access_token: str,
+        search_limit: int, pressing: ReleaseTracklistLookup | None, match_cache: dict[str, dict[str, object]],
+        match_cache_path: Path, refresh: bool, timestamp: str, observations: SourceRecordingObservations,
+        protected: set[tuple[str, ...]], completed: set[SpotifyAlbumAttemptKey] | None,
+        invocation: SpotifyPublishInvocation | None, on_search: Callable[[], None],
+    ) -> tuple[bool, bool]:
+        release_id = rows[0].release_id
+        self.attempted.add(release_id)
+        hints = () if refresh else cached_review_candidates_for_release(rows, match_cache, observations)
+        album_ids = album_recovery_candidate_ids(rows, hints)
+        if not refresh:
+            if not album_ids and not release_has_uncached_track(rows, match_cache):
+                return False, False
+            if release_has_current_album_recovery_attempt(rows, match_cache, album_ids) and not any(
+                release_match_needs_live_proof(record)
+                for row in rows if (record := track_match_cache_entry(row, match_cache)[1])
+            ):
+                return False, False
+
+        key = SpotifyAlbumAttemptKey(rows, hints, search_limit, MATCHER_VERSION, pressing)
+        proof = invocation.release_proofs.get(key) if invocation is not None else None
+        if proof is None and completed is not None and key in completed:
+            if invocation is not None:
+                for row, candidate in invocation.completed_aligned_album_positions.get(key, ()):
+                    self.aligned.setdefault(source_track_binding(row), []).append(candidate)
+            return False, False
+        started_proof = False
+        if proof is not None:
+            result = proof.album
+        else:
+            result = resolve_release_with_album(rows, client, access_token, search_limit, hints, pressing, on_search=on_search)
+            if result.strict_spelling_positions or any(
+                item.match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY for item in result.decisions
+            ):
+                proof = SpotifyReleaseProof(result, hints)
+                started_proof = True
+                if invocation is not None:
+                    invocation.release_proofs[key] = proof
+        if proof is not None:
+            self.proofs[release_id] = proof
+        new_attempt = completed is not None and key not in completed
+        if completed is not None:
+            completed.add(key)
+            if invocation is not None:
+                invocation.completed_aligned_album_positions[key] = result.aligned_album_positions
+        for row, candidate in result.aligned_album_positions:
+            self.aligned.setdefault(source_track_binding(row), []).append(candidate)
+        for row, candidate in result.strict_spelling_positions:
+            self.spellings.setdefault(source_track_binding(row), []).append(candidate)
+        if result.diagnostic:
+            self.diagnostics[release_id] = result.diagnostic
+        if result.used_fallback_track_candidates and len(result.decisions) < len(rows):
+            record_album_recovery_attempt_for_release(rows, match_cache, album_ids)
+        for decision in result.decisions:
+            _, record = track_match_cache_entry(decision.track, match_cache)
+            binding = source_track_binding(decision.track)
+            if binding in protected or (not refresh and cache_record_has_recording_conflict(record)):
+                continue
+            self.decisions[binding] = decision
+            if decision.match_strategy != ALBUM_JOINED_CREDIT_MATCH_STRATEGY:
+                cache_track_match(match_cache, decision, matched_at=timestamp, refresh_match_cache=refresh)
+        save_spotify_track_match_cache(match_cache_path, match_cache)
+        return started_proof, new_attempt
+
+
 def publish_spotify_playlists(
     playlist_output_directory: Path,
     report_path: Path,
@@ -592,7 +732,7 @@ def publish_spotify_playlists(
     cache_hit_count = 0
     processed_track_count = 0
     resume_progress_made = False
-    def count_track_search() -> None:
+    def count_search() -> None:
         nonlocal search_count
         search_count += 1
     replace_validation_error: ValueError | None = None
@@ -624,10 +764,7 @@ def publish_spotify_playlists(
                 if isinstance(spotify_client, SpotifyAlbumLookupClient)
                 else None
             )
-            attempted_album_release_ids: set[str] = set()
-            album_decisions_by_track_key: dict[tuple[str, ...], TrackMatchDecision] = {}
-            aligned_album_positions_by_track: dict[tuple[str, ...], list[SpotifyTrackCandidate]] = {}
-            album_lookup_diagnostics_by_release_id: dict[str, str] = {}
+            release_matches = ReleaseAlbumPass()
             preexisting_matched_cache_keys = (
                 set()
                 if refresh_match_cache
@@ -678,21 +815,22 @@ def publish_spotify_playlists(
                     identity_key = spotify_playlist_item_identity_key(target_playlist_name, item)
                     existing_items_by_identity.setdefault(identity_key, []).append(item)
                 existing_incomplete_spotify_uris = incomplete_spotify_playlist_item_uris(existing_items)
-                existing_complete_items_by_uri = complete_playlist_items_by_uri(existing_items)
+                existing_items_by_uri = playlist_items_by_uri(existing_items)
                 source_positions_by_identity, source_tracks_by_identity = source_order_anchors(
                     target_playlist_name,
                     playlist_tracks,
                     match_cache if publisher_sync_mode == APPEND_SYNC_MODE and not refresh_match_cache else {},
                     existing_incomplete_spotify_uris,
-                    existing_complete_items_by_uri,
+                    existing_items_by_uri,
                 )
                 for source_position, track in enumerate(playlist_tracks, start=1):
                     track_binding = source_track_binding(track)
+                    started_release_proof = False
                     cached_match = None
                     if not refresh_match_cache:
                         cached_match = cached_track_match(track, match_cache, seen_at=timestamp)
                     album_decision = reusable_album_decision(
-                        track, album_decisions_by_track_key.get(track_binding),
+                        track, release_matches.decisions.get(track_binding),
                     )
                     cached_match_is_protected = (
                         cached_match is not None
@@ -707,102 +845,32 @@ def publish_spotify_playlists(
                         and album_decision is None
                         and album_lookup_client is not None
                         and bool(track.release_id)
-                        and track.release_id not in attempted_album_release_ids
+                        and track.release_id not in release_matches.attempted
                         and not new_search_budget_reached(search_count, max_new_searches_per_run)
                     ):
                         release_tracks = release_tracks_by_id.get(track.release_id)
                         if release_tracks and release_is_eligible_for_album_lookup(release_tracks):
-                            attempted_album_release_ids.add(track.release_id)
-                            cached_album_candidates = (
-                                ()
-                                if refresh_match_cache
-                                else cached_review_candidates_for_release(
-                                    release_tracks,
-                                    match_cache,
-                                    recording_observations,
-                                )
+                            started_release_proof, completed_attempt = release_matches.check(
+                                release_tracks, album_lookup_client, access_token, search_limit,
+                                discogs_tracklists.get(track.release_id) if discogs_tracklists else None,
+                                match_cache, match_cache_path, refresh_match_cache, timestamp,
+                                recording_observations, preexisting_matched_cache_keys,
+                                completed_album_attempts, invocation, count_search,
                             )
-                            cached_album_ids = album_recovery_candidate_ids(
-                                release_tracks,
-                                cached_album_candidates,
-                            )
-                            album_recovery_attempt_is_current = (
-                                not refresh_match_cache
-                                and release_has_current_album_recovery_attempt(
-                                    release_tracks,
-                                    match_cache,
-                                    cached_album_ids,
-                                )
-                            )
-                            if (
-                                refresh_match_cache
-                                or (
-                                    not album_recovery_attempt_is_current
-                                    and (
-                                        release_has_uncached_track(release_tracks, match_cache)
-                                        or bool(cached_album_ids)
-                                    )
-                                )
-                            ):
-                                fallback_candidates = () if refresh_match_cache or album_recovery_attempt_is_current else cached_album_candidates
-                                discogs_tracklist = discogs_tracklists.get(track.release_id) if discogs_tracklists else None
-                                attempt_key = SpotifyAlbumAttemptKey(
-                                    tuple(release_tracks), tuple(fallback_candidates), search_limit, MATCHER_VERSION,
-                                    discogs_tracklist,
-                                )
-                                positions: tuple[tuple[PlaylistTrack, SpotifyTrackCandidate], ...] = ()
-                                if completed_album_attempts is None or attempt_key not in completed_album_attempts:
-                                    album_result = resolve_release_with_album(
-                                        source_tracks=release_tracks,
-                                        spotify_client=album_lookup_client,
-                                        access_token=access_token,
-                                        search_limit=search_limit,
-                                        fallback_track_candidates=fallback_candidates,
-                                        source_tracklist=discogs_tracklist,
-                                    )
-                                    positions = album_result.aligned_album_positions
-                                    if completed_album_attempts is not None:
-                                        completed_album_attempts.add(attempt_key)
-                                        resume_progress_made = True
-                                        if invocation is not None:
-                                            invocation.completed_aligned_album_positions[attempt_key] = positions
-                                    search_count += album_result.search_count
-                                    if album_result.diagnostic:
-                                        album_lookup_diagnostics_by_release_id[track.release_id] = album_result.diagnostic
-                                    if (
-                                        album_result.used_fallback_track_candidates
-                                        and len(album_result.decisions) < len(release_tracks)
-                                    ):
-                                        record_album_recovery_attempt_for_release(
-                                            release_tracks,
-                                            match_cache,
-                                            cached_album_ids,
-                                        )
-                                    for resolved_decision in album_result.decisions:
-                                        _, resolved_record = track_match_cache_entry(resolved_decision.track, match_cache)
-                                        resolved_binding = source_track_binding(resolved_decision.track)
-                                        if resolved_binding in preexisting_matched_cache_keys or (
-                                            not refresh_match_cache
-                                            and cache_record_has_recording_conflict(resolved_record)
-                                        ):
-                                            continue
-                                        album_decisions_by_track_key[resolved_binding] = resolved_decision
-                                        cache_track_match(
-                                            match_cache, resolved_decision, matched_at=timestamp, refresh_match_cache=refresh_match_cache,
-                                        )
-                                    save_spotify_track_match_cache(match_cache_path, match_cache)
-                                    album_decision = reusable_album_decision(
-                                        track, album_decisions_by_track_key.get(track_binding),
-                                    )
-                                elif invocation is not None:
-                                    positions = invocation.completed_aligned_album_positions.get(attempt_key) or ()
-                                for position_source, candidate in positions:
-                                    aligned_album_positions_by_track.setdefault(source_track_binding(position_source), []).append(candidate)
-                    aligned_album_positions = aligned_album_positions_by_track.get(track_binding, ())
+                            resume_progress_made |= completed_attempt
+                            album_decision = reusable_album_decision(track, release_matches.decisions.get(track_binding))
+                    aligned_album_positions = release_matches.aligned.get(track_binding, ())
+                    strict_spelling_positions = release_matches.spellings.get(track_binding, ())
+                    release_proof = release_matches.proofs.get(track.release_id)
+                    confirmed = release_proof.confirmed_rows.get(track_binding) if release_proof else None
                     if cached_match is None and not refresh_match_cache and aligned_album_positions:
                         cached_match = cached_track_match(
                             track, match_cache, seen_at=timestamp, aligned_album_positions=aligned_album_positions,
                         )
+                    if confirmed is not None and not cached_match_is_protected:
+                        album_decision = replace(confirmed, track=track)
+                    elif strict_spelling_positions and not cached_match_is_protected and cached_match and cached_match.decision.status != MATCHED:
+                        cached_match = None
                     cached_review_query = (
                         build_base_title_version_review_query(cached_match.decision)
                         if cached_match is not None and album_decision is None
@@ -812,6 +880,7 @@ def publish_spotify_playlists(
                         not cached_match_is_protected
                         and album_decision is None
                         and (cached_match is None or cached_review_query is not None)
+                        and not (started_release_proof or strict_spelling_positions)
                         and new_search_budget_reached(search_count, max_new_searches_per_run)
                     ):
                         if publisher_sync_mode == APPEND_SYNC_MODE:
@@ -890,7 +959,8 @@ def publish_spotify_playlists(
                                     search_limit=search_limit,
                                     fail_on_api_error=invocation is not None,
                                     aligned_album_positions=aligned_album_positions,
-                                    on_search=count_track_search,
+                                    strict_spelling_positions=strict_spelling_positions,
+                                    on_search=count_search,
                                 )
                             finally:
                                 track_search_count = search_count - searches_before_row
@@ -898,8 +968,17 @@ def publish_spotify_playlists(
                                     searched_row_count += 1
                             decision = search_result.decision
                             match_source = MATCH_SOURCE_SEARCH
-                        if decision.status == UNMATCHED and match_source == MATCH_SOURCE_SEARCH:
-                            album_lookup_diagnostic = album_lookup_diagnostics_by_release_id.get(track.release_id, "")
+                        if decision.match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY and confirmed is None:
+                            decision = confirm_joined_album_track(decision, spotify_client, access_token)
+                        if release_proof is not None and confirmed is None and decision.status == MATCHED and (
+                            decision.match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY or decision.spelling_coverage == "scoped_album"
+                        ):
+                            release_proof.confirmed_rows[track_binding] = decision
+                            resume_progress_made |= invocation is not None
+                        if match_source == MATCH_SOURCE_SEARCH and (decision.status == UNMATCHED or (
+                            decision.status == AMBIGUOUS and decision.match_strategy == CATALOGUE_SPELLING_STRATEGY
+                        )):
+                            album_lookup_diagnostic = release_matches.diagnostics.get(track.release_id, "")
                             if album_lookup_diagnostic:
                                 decision = replace(
                                     decision,
@@ -961,7 +1040,7 @@ def publish_spotify_playlists(
                             publisher_sync_mode=publisher_sync_mode,
                             existing_items_by_identity=existing_items_by_identity,
                             existing_incomplete_spotify_uris=existing_incomplete_spotify_uris,
-                            existing_complete_items_by_uri=existing_complete_items_by_uri,
+                            existing_items_by_uri=existing_items_by_uri,
                             source_matches=source_matches,
                             recording_conflict=recording_conflict,
                         )
@@ -1026,6 +1105,14 @@ def publish_spotify_playlists(
                                 track, match_cache, aligned_album_positions=aligned_album_positions,
                             ) is not None:
                                 resume_progress_made = True
+                            if release_proof is not None and invocation is not None:
+                                # Our own cache writes can replace old hints. Only alias the resulting observed state.
+                                rows = release_tracks_by_id[track.release_id]
+                                current_hints = cached_review_candidates_for_release(rows, match_cache, recording_observations)
+                                lookup = discogs_tracklists.get(track.release_id) if discogs_tracklists else None
+                                current_key = SpotifyAlbumAttemptKey(rows, current_hints, search_limit, MATCHER_VERSION, lookup)
+                                if release_proof.recognizes_hints(current_hints):
+                                    invocation.release_proofs[current_key] = release_proof
                         current_conflict = recording_conflict
                         if allow_partial and publish_decision.status == AMBIGUOUS and decision.status == MATCHED:
                             current_conflict = publish_decision.reason
@@ -1088,11 +1175,13 @@ def publish_spotify_playlists(
                             existing_items = spotify_playlist_items_from_final_items(
                                 playlist_final_items(final_items, target_playlist_name)
                             )
-                            existing_complete_items_by_uri = complete_playlist_items_by_uri(existing_items)
+                            existing_items_by_uri = playlist_items_by_uri(existing_items)
                             append_candidates = []
                         if debug_log:
                             debug_log(f"publish_track_done index={processed_track_count} status={publish_decision.status} source={match_source}")
-                        if should_stop_for_new_search_budget(
+                        continue_release = (release_proof is not None and source_position < len(playlist_tracks)
+                                            and playlist_tracks[source_position].release_id == track.release_id)
+                        if not continue_release and should_stop_for_new_search_budget(
                             search_count=search_count,
                             max_new_searches_per_run=max_new_searches_per_run,
                             processed_track_count=processed_track_count,
@@ -1845,7 +1934,7 @@ def build_publish_decision(
     publisher_sync_mode: str,
     existing_items_by_identity: Mapping[str, Sequence[SpotifyPlaylistItem]],
     existing_incomplete_spotify_uris: set[str],
-    existing_complete_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
+    existing_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
     source_matches: PlaylistSourceMatches,
     recording_conflict: str,
 ) -> PlaylistPublishDecision:
@@ -1890,7 +1979,7 @@ def build_publish_decision(
             target_playlist_name,
             existing_items_by_identity.get(identity_key, ()),
             existing_incomplete_spotify_uris,
-            existing_complete_items_by_uri,
+            existing_items_by_uri,
             earlier_match.match if earlier_match else None,
         )
     if status == WOULD_ADD:
@@ -1918,7 +2007,7 @@ def build_publish_decision(
 
 
 def uses_recording_edition_proof(strategy: str, candidates: Sequence[SpotifyTrackCandidate]) -> bool:
-    return strategy in CATALOGUE_RECORDING_STRATEGIES or strategy == SAME_RECORDING_EDITION_MATCH_STRATEGY or (
+    return strategy in CATALOGUE_RECORDING_STRATEGIES or strategy in {SAME_RECORDING_EDITION_MATCH_STRATEGY, ALBUM_JOINED_CREDIT_MATCH_STRATEGY} or (
         strategy == REPEATED_PERFORMER_CREDIT_STRATEGY and len(candidates) > 1
     )
 
@@ -1940,7 +2029,7 @@ def edition_cohort_uris(decision: TrackMatchDecision) -> set[str]:
 def append_equivalent_uris(decision: TrackMatchDecision) -> set[str]:
     if decision.match_strategy == EXACT_TITLE_RECORDING_STRATEGY:
         return {candidate.uri for candidate in decision.review_candidates}
-    if decision.match_strategy in CATALOGUE_RECORDING_STRATEGIES and decision.spotify_uri:
+    if decision.match_strategy in CATALOGUE_RECORDING_STRATEGIES | {ALBUM_JOINED_CREDIT_MATCH_STRATEGY} and decision.spotify_uri:
         return {decision.spotify_uri}
     return edition_cohort_uris(decision)
 
@@ -1948,17 +2037,25 @@ def append_equivalent_uris(decision: TrackMatchDecision) -> set[str]:
 def playlist_recording_metadata_conflicts(
     target_playlist_name: str,
     candidates: Sequence[SpotifyTrackCandidate],
-    existing_complete_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
+    existing_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
 ) -> bool:
-    return any(
-        spotify_playlist_item_identity_key(target_playlist_name, item)
-        != spotify_candidate_identity_key(target_playlist_name, candidate)
-        or candidate.recording_metadata().conflicts_with(spotify_recording_metadata_from_values(
-            title=item.name, artist_names=item.artists, album_name=item.album_name, album_id="",
-        ))
-        for candidate in candidates
-        for item in existing_complete_items_by_uri.get(candidate.uri, ())
-    )
+    for candidate in candidates:
+        expected = candidate.recording_metadata()
+        for item in existing_items_by_uri.get(candidate.uri, ()):
+            if (spotify_playlist_item_has_identity_metadata(item)
+                    and spotify_playlist_item_identity_key(target_playlist_name, item)
+                    != spotify_candidate_identity_key(target_playlist_name, candidate)):
+                return True
+            observed = spotify_recording_metadata_from_values(
+                title=item.name, artist_names=item.artists, album_name=item.album_name, album_id="",
+            )
+            if not item.artist_credits_complete:
+                if expected.artist_names and not set(observed.artist_names).issubset(expected.artist_names):
+                    return True
+                observed = replace(observed, artist_names=())
+            if expected.conflicts_with(observed):
+                return True
+    return False
 
 
 def append_track_disposition(
@@ -1966,14 +2063,14 @@ def append_track_disposition(
     target_playlist_name: str,
     existing_identity_items: Sequence[SpotifyPlaylistItem],
     existing_incomplete_spotify_uris: set[str],
-    existing_complete_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
+    existing_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
     earlier_source_match: TrackMatchDecision | None,
 ) -> tuple[str, str, str]:
     cohort_uris = append_equivalent_uris(decision)
     if cohort_uris:
         if playlist_recording_metadata_conflicts(
             target_playlist_name, tuple(candidate for candidate in decision.review_candidates if candidate.uri in cohort_uris),
-            existing_complete_items_by_uri,
+            existing_items_by_uri,
         ):
             return (
                 AMBIGUOUS,
@@ -1983,7 +2080,8 @@ def append_track_disposition(
         complete_identity_uris = [
             item.uri for item in existing_identity_items if spotify_playlist_item_has_identity_metadata(item)
         ]
-        existing_uri = next((uri for uri in existing_complete_items_by_uri if uri in cohort_uris), None)
+        existing_uri = next((uri for uri, items in existing_items_by_uri.items()
+                             if uri in cohort_uris and any(spotify_playlist_item_has_identity_metadata(item) for item in items)), None)
         incomplete_uri = min(cohort_uris & existing_incomplete_spotify_uris, default="")
         if existing_uri is None and not incomplete_uri and complete_identity_uris:
             return (
@@ -1993,7 +2091,9 @@ def append_track_disposition(
                 "with a URI outside the proven recording copies",
             )
     else:
-        existing_uri = decision.spotify_uri if existing_identity_items or decision.spotify_uri in existing_complete_items_by_uri else None
+        existing_uri = decision.spotify_uri if existing_identity_items or any(
+            spotify_playlist_item_has_identity_metadata(item) for item in existing_items_by_uri.get(decision.spotify_uri, ())
+        ) else None
         incomplete_uri = decision.spotify_uri if decision.spotify_uri in existing_incomplete_spotify_uris else ""
 
     if earlier_source_match is not None:
@@ -2028,6 +2128,7 @@ def publish_reason_with_match_details(
 ) -> str:
     if decision.match_strategy in CATALOGUE_RECORDING_STRATEGIES | {
         ALPHANUMERIC_SPACING_MATCH_STRATEGY,
+        ALBUM_JOINED_CREDIT_MATCH_STRATEGY,
         REPEATED_PERFORMER_CREDIT_STRATEGY,
         SAME_RECORDING_EDITION_MATCH_STRATEGY,
         SPOTIFY_ORIGINAL_ANNOTATION_MATCH_STRATEGY,
@@ -2362,6 +2463,7 @@ def spotify_playlist_items_from_final_items(final_items: Sequence[FinalPlaylistI
             artists=item.artist_names,
             album_name=item.album_name,
             position=index,
+            artist_credits_complete=item.artist_credits_complete,
         )
         for index, item in enumerate(final_items)
     )
@@ -2392,7 +2494,7 @@ def source_order_anchors(
     tracks: Sequence[PlaylistTrack],
     match_cache: Mapping[str, Mapping[str, object]],
     existing_incomplete_spotify_uris: set[str],
-    existing_complete_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
+    existing_items_by_uri: Mapping[str, Sequence[SpotifyPlaylistItem]],
 ) -> tuple[dict[str, int], dict[str, PlaylistTrack]]:
     positions: dict[str, int] = {}
     sources: dict[str, PlaylistTrack] = {}
@@ -2414,12 +2516,12 @@ def source_order_anchors(
                 uris = append_equivalent_uris(decision) or {decision.spotify_uri}
                 candidates = tuple(candidate for candidate in decision.review_candidates if candidate.uri in uris)
                 if not playlist_recording_metadata_conflicts(
-                    target_playlist_name, candidates, existing_complete_items_by_uri,
+                    target_playlist_name, candidates, existing_items_by_uri,
                 ):
                     identity_keys.extend(
                         spotify_uri_membership_key(target_playlist_name, candidate.uri)
                         for candidate in candidates
-                        if candidate.uri in existing_complete_items_by_uri or candidate.uri in existing_incomplete_spotify_uris
+                        if candidate.uri in existing_items_by_uri or candidate.uri in existing_incomplete_spotify_uris
                     )
         for identity_key in identity_keys:
             positions.setdefault(identity_key, position)
@@ -2444,12 +2546,12 @@ def incomplete_spotify_playlist_item_uris(existing_items: Sequence[SpotifyPlayli
     }
 
 
-def complete_playlist_items_by_uri(
+def playlist_items_by_uri(
     existing_items: Sequence[SpotifyPlaylistItem],
 ) -> dict[str, list[SpotifyPlaylistItem]]:
     items_by_uri: dict[str, list[SpotifyPlaylistItem]] = {}
     for item in existing_items:
-        if item.uri and spotify_playlist_item_has_identity_metadata(item):
+        if item.uri:
             items_by_uri.setdefault(item.uri, []).append(item)
     return items_by_uri
 
@@ -2458,6 +2560,7 @@ def spotify_playlist_item_has_identity_metadata(item: SpotifyPlaylistItem) -> bo
     return bool(
         clean_cell(item.name)
         and clean_cell(item.album_name)
+        and item.artist_credits_complete
         and normalized_identity_artists(item.artists)
     )
 
@@ -2499,6 +2602,7 @@ def final_playlist_item_from_existing(target_playlist_name: str, item: SpotifyPl
         track_name=item.name,
         artist_names=item.artists,
         album_name=item.album_name,
+        artist_credits_complete=item.artist_credits_complete,
     )
 
 
