@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
@@ -21,6 +21,7 @@ from publishers.spotify.matching import (
     has_legacy_loss,
     normalized_nonempty_music_values_match,
     MATCHED,
+    SPOTIFY_TRACK_SEARCH_QUERY_CHARACTER_LIMIT,
     PlaylistTrack,
     SpotifyTrackCandidate,
     TrackMatchDecision,
@@ -48,6 +49,7 @@ ALBUM_ALPHANUMERIC_SPACING_MATCH_STRATEGY = (
     "exact_track_in_alphanumeric_spacing_validated_album"
 )
 ALBUM_POSITION_MATCH_STRATEGY = "validated_album_position"
+ALBUM_JOINED_CREDIT_MATCH_STRATEGY = "album_joined_credit"
 ALBUM_EXACT_TRACK_MATCH_REASON = "track matched exactly within a validated Spotify album"
 ALBUM_ALPHANUMERIC_SPACING_MATCH_REASON = (
     f"{ALBUM_EXACT_TRACK_MATCH_REASON} after normalizing letter-number spacing"
@@ -68,6 +70,8 @@ class SpotifyAlbumCandidate:
     name: str
     artists: tuple[str, ...]
     total_tracks: int
+    artist_credits_complete: bool = True
+    has_complete_album_metadata: bool = True
 
 
 @dataclass(frozen=True)
@@ -106,6 +110,9 @@ class _AlbumAssessment:
     decisions: tuple[TrackMatchDecision, ...]
 
 
+SpotifyAlbumPosition = tuple[PlaylistTrack, SpotifyTrackCandidate]
+
+
 @dataclass(frozen=True)
 class SpotifyReleaseAlbumMatchResult:
     decisions: tuple[TrackMatchDecision, ...]
@@ -113,7 +120,17 @@ class SpotifyReleaseAlbumMatchResult:
     diagnostic: str = ""
     validation_diagnostics: tuple[SpotifyAlbumValidationDiagnostic, ...] = ()
     used_fallback_track_candidates: bool = False
-    aligned_album_positions: tuple[tuple[PlaylistTrack, SpotifyTrackCandidate], ...] = ()
+    aligned_album_positions: tuple[SpotifyAlbumPosition, ...] = ()
+    strict_spelling_positions: tuple[SpotifyAlbumPosition, ...] = ()
+    confirmed_listing: tuple[SpotifyTrackCandidate, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PressingProof:
+    decisions: tuple[TrackMatchDecision, ...] = ()
+    spelling_positions: tuple[SpotifyAlbumPosition, ...] = ()
+    diagnostic: str = ""
+    confirmed_listing: tuple[SpotifyTrackCandidate, ...] = ()
 
 
 @runtime_checkable
@@ -132,9 +149,34 @@ class SpotifyAlbumLookupClient(Protocol):
     ) -> tuple[SpotifyAlbumTrack, ...]: ...
 
 
-def build_spotify_album_search_query(album_name: str) -> str:
+@runtime_checkable
+class _SpotifyAlbumCoverageClient(Protocol):
+    def search_albums_with_coverage(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], bool]: ...
+
+    def get_album_tracks_with_coverage(
+        self, access_token: str, album_id: str,
+    ) -> tuple[tuple[SpotifyAlbumTrack, ...], bool]: ...
+
+
+@runtime_checkable
+class _AlbumSearchPageClient(Protocol):
+    def search_albums_with_page_evidence(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]: ...
+
+
+def build_spotify_album_search_query(album_name: str, *, artist_name: str = "") -> str:
     clean_album_name = quote_search_filter_value(album_name)
-    return f'album:"{clean_album_name}"' if clean_album_name else ""
+    if not clean_album_name:
+        return ""
+    album_query = f'album:"{clean_album_name}"'
+    clean_artist_name = quote_search_filter_value(artist_name)
+    if not clean_artist_name:
+        return album_query
+    query = f'{album_query} artist:"{clean_artist_name}"'
+    return query if len(query) <= SPOTIFY_TRACK_SEARCH_QUERY_CHARACTER_LIMIT else ""
 
 
 def release_is_eligible_for_album_lookup(source_tracks: Sequence[PlaylistTrack]) -> bool:
@@ -159,6 +201,8 @@ def resolve_release_with_album(
     search_limit: int = 10,
     fallback_track_candidates: Sequence[SpotifyTrackCandidate] = (),
     source_tracklist: ReleaseTracklistLookup | None = None,
+    *,
+    on_search: Callable[[], None] | None = None,
 ) -> SpotifyReleaseAlbumMatchResult:
     source_tracks = tuple(source_tracks)
     if not release_is_eligible_for_album_lookup(source_tracks):
@@ -169,11 +213,98 @@ def resolve_release_with_album(
         )
 
     album_search_query = build_spotify_album_search_query(source_tracks[0].album_name)
-    candidates = spotify_client.search_albums(
-        access_token=access_token,
-        query=album_search_query,
-        limit=search_limit,
+    source_pressing = (
+        source_tracklist
+        if source_tracklist is not None and complete_source_tracklist_matches(source_tracks, source_tracklist)
+        else None
     )
+    coverage_client = (
+        spotify_client
+        if source_pressing is not None and isinstance(spotify_client, _SpotifyAlbumCoverageClient)
+        else None
+    )
+    search_count = 0
+    listings: dict[str, tuple[tuple[SpotifyAlbumTrack, ...], bool]] = {}
+
+    def search(query: str) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]:
+        nonlocal search_count
+        if on_search is not None:
+            on_search()
+        search_count += 1
+        if coverage_client is not None:
+            if isinstance(coverage_client, _AlbumSearchPageClient):
+                return coverage_client.search_albums_with_page_evidence(access_token, query, search_limit)
+            albums, complete = coverage_client.search_albums_with_coverage(access_token, query, search_limit)
+            return albums, "complete" if complete else "invalid"
+        return spotify_client.search_albums(access_token=access_token, query=query, limit=search_limit), "invalid"
+
+    def listing(album_id: str) -> tuple[tuple[SpotifyAlbumTrack, ...], bool]:
+        if album_id not in listings:
+            listings[album_id] = (
+                coverage_client.get_album_tracks_with_coverage(access_token, album_id)
+                if coverage_client is not None
+                else (spotify_client.get_album_tracks(access_token=access_token, album_id=album_id), False)
+            )
+        return listings[album_id]
+
+    broad_candidates, broad_coverage = search(album_search_query)
+    focused_candidates: tuple[SpotifyAlbumCandidate, ...] = ()
+    proof = _PressingProof()
+    if coverage_client is not None and source_pressing is not None:
+        release_credits = complete_credit_keys(source_credit_names(source_pressing.artist_name))
+        joined_credits = _joined_artist_credits(source_pressing.artist_name)
+        album_title = normalize_recording_evidence_text(source_pressing.album_name)
+        if release_credits and album_title:
+            proof_query = album_search_query
+            search_complete = broad_coverage == "complete"
+            if not search_complete or not any(
+                normalize_recording_evidence_text(album.name) == album_title
+                and album.total_tracks == len(source_tracks)
+                and _album_credit_is_compatible(album, release_credits, joined_credits)
+                for album in broad_candidates
+            ):
+                discovery_artist = (
+                    source_pressing.artist_name.split(" & ", maxsplit=1)[0]
+                    if joined_credits else source_pressing.artist_name
+                )
+                focused_query = build_spotify_album_search_query(source_pressing.album_name, artist_name=discovery_artist)
+                if focused_query and focused_query != album_search_query:
+                    focused_candidates, focused_coverage = search(focused_query)
+                    search_complete = broad_coverage in {"complete", "truncated"} and focused_coverage == "complete"
+                    proof_query = focused_query
+            if search_complete:
+                proof = _prove_complete_pressing(
+                    source_tracks, album_title, release_credits, joined_credits,
+                    (*broad_candidates, *focused_candidates), fallback_track_candidates, listing, proof_query,
+                )
+            else:
+                proof = _PressingProof(diagnostic="Spotify album search coverage was incomplete")
+
+    if proof.decisions:
+        return SpotifyReleaseAlbumMatchResult(decisions=proof.decisions, search_count=search_count)
+
+    legacy_result = _resolve_ordinary_album_matches(
+        source_tracks, broad_candidates, album_search_query, search_count, fallback_track_candidates, source_pressing,
+        listing, set(listings), {album.album_id for album in focused_candidates},
+    )
+    diagnostic = legacy_result.diagnostic
+    if diagnostic and proof.diagnostic:
+        diagnostic = f"{diagnostic}. {proof.diagnostic}"
+    return replace(legacy_result, strict_spelling_positions=proof.spelling_positions,
+                   confirmed_listing=proof.confirmed_listing, diagnostic=diagnostic)
+
+
+def _resolve_ordinary_album_matches(
+    source_tracks: Sequence[PlaylistTrack],
+    candidates: Sequence[SpotifyAlbumCandidate],
+    album_search_query: str,
+    search_count: int,
+    fallback_track_candidates: Sequence[SpotifyTrackCandidate],
+    source_pressing: ReleaseTracklistLookup | None,
+    listing: Callable[[str], tuple[tuple[SpotifyAlbumTrack, ...], bool]],
+    previously_fetched_ids: set[str],
+    focused_album_ids: set[str],
+) -> SpotifyReleaseAlbumMatchResult:
     normalized_source_album_name = normalize_alphanumeric_spacing(source_tracks[0].album_name)
     exact_album_candidates_by_id: dict[str, SpotifyAlbumCandidate] = {}
     for candidate in candidates:
@@ -193,40 +324,35 @@ def resolve_release_with_album(
             # Alternate hints can trigger the direct search and need a receipt for this completed check.
             return SpotifyReleaseAlbumMatchResult(
                 decisions=(),
-                search_count=1,
+                search_count=search_count,
                 diagnostic="Spotify returned no album candidate with a matching title",
                 used_fallback_track_candidates=bool(
                     album_candidates_from_track_candidates(source_tracks, fallback_track_candidates)
                 ),
             )
         candidates_came_from_track_search = True
-    if len(exact_album_candidates) > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
+    direct_fetch_ids = previously_fetched_ids | {album.album_id for album in exact_album_candidates}
+    focused_only_ids = focused_album_ids - exact_album_candidates_by_id.keys()
+    if len(direct_fetch_ids) > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
         return SpotifyReleaseAlbumMatchResult(
             decisions=(),
-            search_count=1,
+            search_count=search_count,
             diagnostic=(
-                f"Spotify returned {len(exact_album_candidates)} album candidates with a matching title; "
+                f"Spotify returned {len(direct_fetch_ids)} album candidates with a matching title; "
                 f"the safe maximum is {MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH}"
             ),
             used_fallback_track_candidates=candidates_came_from_track_search,
         )
 
     def assess_album(album: SpotifyAlbumCandidate) -> _AlbumAssessment:
-        spotify_tracks = spotify_client.get_album_tracks(
-            access_token=access_token,
-            album_id=album.album_id,
-        )
-        return _AlbumAssessment(
-            album=album,
-            spotify_tracks=spotify_tracks,
-            diagnostic=analyze_album_sequence(source_tracks, album, spotify_tracks),
-            decisions=match_release_tracks_to_album(
-                source_tracks,
-                album,
-                spotify_tracks,
-                album_search_query,
-            ),
-        )
+        spotify_tracks, _ = listing(album.album_id)
+        decisions = match_release_tracks_to_album(source_tracks, album, spotify_tracks, album_search_query)
+        if album.album_id in focused_only_ids:
+            decisions = tuple(
+                decision for decision in decisions if decision.match_strategy != ALBUM_POSITION_MATCH_STRATEGY
+            )
+        return _AlbumAssessment(album, spotify_tracks, analyze_album_sequence(source_tracks, album, spotify_tracks),
+                                decisions)
 
     assessments = tuple(assess_album(album) for album in exact_album_candidates)
     checking_cached_after_direct_rejection = False
@@ -237,11 +363,11 @@ def resolve_release_with_album(
         remaining_candidates = tuple(
             album for album in cached_candidates if album.album_id not in exact_album_candidates_by_id
         )
-        candidate_count = len(assessments) + len(remaining_candidates)
+        candidate_count = len(direct_fetch_ids | {album.album_id for album in remaining_candidates})
         if candidate_count > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
             return SpotifyReleaseAlbumMatchResult(
                 decisions=(),
-                search_count=1,
+                search_count=search_count,
                 diagnostic=(
                     f"Direct and cached matching-title Spotify album candidates total {candidate_count}. "
                     f"The safe maximum is {MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH}, so no cached album was fetched."
@@ -284,20 +410,177 @@ def resolve_release_with_album(
             decisions, strict_album_recovery=checking_cached_after_direct_rejection,
         )
     aligned_album_positions = ()
-    if source_tracklist is not None and complete_source_tracklist_matches(source_tracks, source_tracklist):
+    if source_pressing is not None:
         aligned_album_positions = tuple(
             position
             for assessment in assessments
-            for position in independently_aligned_spelling_positions(source_tracks, assessment)
-        ) + independently_aligned_composer_positions(source_tracks, source_tracklist.artist_name, assessments)
+            for position in independently_aligned_spelling_positions(
+                source_tracks, assessment.album, assessment.spotify_tracks,
+            )
+        ) + independently_aligned_composer_positions(source_tracks, source_pressing.artist_name, assessments)
     return SpotifyReleaseAlbumMatchResult(
         decisions=decisions,
-        search_count=1,
+        search_count=search_count,
         diagnostic=diagnostic,
         validation_diagnostics=validation_diagnostics,
         used_fallback_track_candidates=candidates_came_from_track_search,
         aligned_album_positions=aligned_album_positions,
     )
+
+
+def _ordered_credit_keys(names: Sequence[str]) -> tuple[str, ...]:
+    return tuple(normalize_recording_evidence_text(name) for name in names)
+
+
+def _joined_artist_credits(source_artist: str) -> tuple[str, ...]:
+    # Discogs flattened exactly two artists into one literal ampersand credit.
+    parts = _ordered_credit_keys(re.split(r"(?<= )&(?= )", source_artist))
+    return parts if len(parts) == 2 and all(parts) and parts[0] != parts[1] else ()
+
+
+def _album_credit_is_compatible(
+    album: SpotifyAlbumCandidate, release_credits: tuple[str, ...], joined_credits: tuple[str, ...],
+) -> bool:
+    return album.has_complete_album_metadata and album.artist_credits_complete and (
+        complete_credit_keys(album.artists) == release_credits
+        or bool(joined_credits) and _ordered_credit_keys(album.artists) == joined_credits
+    )
+
+
+def _pressing_album_candidates(
+    album_title: str,
+    release_credits: tuple[str, ...],
+    joined_credits: tuple[str, ...],
+    albums: Sequence[SpotifyAlbumCandidate],
+    track_hints: Sequence[SpotifyTrackCandidate],
+) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]:
+    by_id: dict[str, list[SpotifyAlbumCandidate]] = {}
+    for album in albums:
+        if album.album_id:
+            by_id.setdefault(album.album_id, []).append(album)
+    matching_albums = [
+        album for album in albums if normalize_recording_evidence_text(album.name) in {"", album_title}
+    ]
+    if any(not album.album_id or not album.name.strip() or not album.has_complete_album_metadata
+           for album in matching_albums):
+        return (), "Spotify returned incomplete album metadata in the matching-title results"
+    possible_ids = dict.fromkeys(
+        [album.album_id for album in matching_albums]
+        + [hint.album_id for hint in track_hints
+           if hint.album_id and normalize_recording_evidence_text(hint.album_name) == album_title]
+    )
+    plausible: list[SpotifyAlbumCandidate] = []
+    for album_id in possible_ids:
+        variants = by_id.get(album_id, [])
+        # Track hints identify albums to consider. They contain track-level credits and no declared album count.
+        if not variants:
+            return (), "a cached matching-title album has no authoritative album metadata"
+        if any(not album.has_complete_album_metadata for album in variants):
+            return (), "Spotify returned incomplete album metadata for one album ID"
+        if all(
+            album.artist_credits_complete and complete_credit_keys(album.artists)
+            and not _album_credit_is_compatible(album, release_credits, joined_credits)
+            for album in variants
+        ):
+            continue
+        metadata = {
+            (normalize_recording_evidence_text(album.name), _ordered_credit_keys(album.artists), album.total_tracks,
+             album.uri)
+            for album in variants
+        }
+        if len(metadata) != 1:
+            return (), "Spotify returned conflicting metadata for one album ID"
+        album = variants[0]
+        if (
+            any(not _album_credit_is_compatible(variant, release_credits, joined_credits) for variant in variants)
+            or normalize_recording_evidence_text(album.name) != album_title
+            or album.total_tracks < 1 or album.uri != f"spotify:album:{album_id}"
+        ):
+            return (), "a plausible Spotify album has incomplete or inconsistent metadata"
+        plausible.append(album)
+    return tuple(plausible), ""
+
+
+def _prove_complete_pressing(
+    rows: Sequence[PlaylistTrack],
+    album_title: str,
+    release_credits: tuple[str, ...],
+    joined_credits: tuple[str, ...],
+    albums: Sequence[SpotifyAlbumCandidate],
+    track_hints: Sequence[SpotifyTrackCandidate],
+    listing: Callable[[str], tuple[tuple[SpotifyAlbumTrack, ...], bool]],
+    search_query: str,
+) -> _PressingProof:
+    plausible, diagnostic = _pressing_album_candidates(album_title, release_credits, joined_credits, albums, track_hints)
+    if diagnostic:
+        return _PressingProof(diagnostic=diagnostic)
+    if not plausible:
+        return _PressingProof(diagnostic="Spotify found no matching-title album with compatible release credits")
+    if len(plausible) > MAXIMUM_EXACT_ALBUM_CANDIDATES_TO_FETCH:
+        return _PressingProof(diagnostic=f"{len(plausible)} plausible Spotify albums exceed the five-listing limit")
+
+    joined_editions: list[tuple[SpotifyAlbumCandidate, tuple[SpotifyAlbumTrack, ...]]] = []
+    spelling_editions: list[tuple[tuple[SpotifyAlbumPosition, ...], SpotifyAlbumCandidate, tuple[SpotifyAlbumTrack, ...]]] = []
+    observed_albums_by_uri: dict[str, set[str]] = {}
+    source_titles = tuple(normalize_recording_evidence_text(row.track_name) for row in rows)
+    unique_source_titles = all(source_titles) and len(set(source_titles)) == len(source_titles)
+    for album in plausible:
+        tracks, complete = listing(album.album_id)
+        if (
+            not complete or len(tracks) != album.total_tracks or not _complete_ordered_album_tracks(tracks)
+            or not all(complete_credit_keys(track.artists) for track in tracks)
+            or len({track.uri for track in tracks}) != len(tracks)
+        ):
+            return _PressingProof(diagnostic=f"Spotify album {album.album_id} has an incomplete or inconsistent tracklist")
+        for track in tracks:
+            observed_albums_by_uri.setdefault(track.uri, set()).add(album.album_id)
+        if len(tracks) != len(rows) or not unique_source_titles:
+            continue
+        spotify_titles = tuple(normalize_recording_evidence_text(track.name) for track in tracks)
+        if len(set(spotify_titles)) != len(spotify_titles):
+            continue
+        album_credits = _ordered_credit_keys(album.artists)
+        if (
+            joined_credits and source_titles == spotify_titles
+            and all(_joined_artist_credits(row.artist_name) == joined_credits for row in rows)
+            and all(_ordered_credit_keys(track.artists) == album_credits for track in tracks)
+        ):
+            joined_editions.append((album, tracks))
+        if complete_credit_keys(album.artists) == release_credits:
+            positions = independently_aligned_spelling_positions(rows, album, tracks, strict=True)
+            if positions:
+                spelling_editions.append((positions, album, tracks))
+
+    if len(joined_editions) > 1:
+        return _PressingProof(diagnostic="multiple Spotify albums matched the complete joined-credit release")
+    if joined_editions:
+        album, tracks = joined_editions[0]
+        if _ordered_credit_keys(album.artists) == joined_credits:
+            if any(len(observed_albums_by_uri[track.uri]) != 1 for track in tracks):
+                return _PressingProof(diagnostic="a joined-credit track URI appeared under different Spotify album IDs")
+            return _PressingProof(decisions=tuple(
+                album_track_match_decision(
+                    row, track, album, search_query, ALBUM_JOINED_CREDIT_MATCH_STRATEGY,
+                    "track title and joined credits matched at the source position on one complete Spotify album",
+                )
+                for row, track in zip(rows, tracks, strict=True)
+            ))
+    if len(spelling_editions) > 1:
+        return _PressingProof(diagnostic="multiple Spotify albums supported the complete spelling alignment")
+    if spelling_editions:
+        aligned, album, tracks = spelling_editions[0]
+        positions = tuple(
+            (row, candidate) for row, candidate in aligned
+            if normalize_recording_evidence_text(row.track_name) != normalize_recording_evidence_text(candidate.name)
+            and len(observed_albums_by_uri[candidate.uri]) == 1
+        )
+        if positions:
+            listing_evidence = tuple(
+                SpotifyTrackCandidate(item.uri, item.name, item.artists, album.name, album.album_id,
+                                      is_playable=item.is_playable) for item in tracks
+            )
+            return _PressingProof(spelling_positions=positions, confirmed_listing=listing_evidence)
+    return _PressingProof(diagnostic="Spotify listings did not establish one complete ordered source match")
 
 
 def complete_source_tracklist_matches(
@@ -338,7 +621,8 @@ def independently_aligned_composer_positions(
             len(hits) != len(source_tracks) or len(hits) != album.total_tracks
             or complete_credit_keys(album.artists) != release_credits
             or len({hit.uri for hit in hits}) != len(hits)
-            or not complete_ordered_composer_album(assessment.spotify_tracks)
+            or not _complete_ordered_album_tracks(assessment.spotify_tracks)
+            or any(track.is_playable is False for track in assessment.spotify_tracks)
         ):
             continue
 
@@ -363,7 +647,7 @@ def independently_aligned_composer_positions(
     )
 
 
-def complete_ordered_composer_album(tracks: Sequence[SpotifyAlbumTrack]) -> bool:
+def _complete_ordered_album_tracks(tracks: Sequence[SpotifyAlbumTrack]) -> bool:
     disc, number = 1, 0
     for track in tracks:
         position = (track.disc_number, track.track_number)
@@ -371,7 +655,7 @@ def complete_ordered_composer_album(tracks: Sequence[SpotifyAlbumTrack]) -> bool
             position not in {(disc, number + 1), (disc + 1, 1)}
             or (number == 0 and position != (1, 1))
             or not track.artist_credits_complete or not track.name.strip()
-            or track.is_playable is False or not spotify_track_uri_is_structurally_valid(track.uri)
+            or not spotify_track_uri_is_structurally_valid(track.uri)
         ):
             return False
         disc, number = position
@@ -379,9 +663,12 @@ def complete_ordered_composer_album(tracks: Sequence[SpotifyAlbumTrack]) -> bool
 
 
 def independently_aligned_spelling_positions(
-    source_tracks: Sequence[PlaylistTrack], assessment: _AlbumAssessment,
-) -> tuple[tuple[PlaylistTrack, SpotifyTrackCandidate], ...]:
-    album, spotify_tracks = assessment.album, assessment.spotify_tracks
+    source_tracks: Sequence[PlaylistTrack],
+    album: SpotifyAlbumCandidate,
+    spotify_tracks: Sequence[SpotifyAlbumTrack],
+    *,
+    strict: bool = False,
+) -> tuple[SpotifyAlbumPosition, ...]:
     positions = tuple((track.disc_number, track.track_number) for track in spotify_tracks)
     if (
         len(source_tracks) != len(spotify_tracks) or len(spotify_tracks) != album.total_tracks
@@ -396,21 +683,40 @@ def independently_aligned_spelling_positions(
     source_counts, spotify_counts = Counter(source_titles), Counter(spotify_titles)
     source_credits = tuple(complete_credit_keys(source_credit_names(track.artist_name)) for track in source_tracks)
     spotify_credits = tuple(complete_credit_keys(track.artists) for track in spotify_tracks)
+    if strict:
+        spotify_index_by_title = {title: index for index, title in enumerate(spotify_titles)}
+        if any(
+            (offset := spotify_index_by_title.get(title)) is not None and offset != index
+            and source_credits[index] and source_credits[index] == spotify_credits[offset]
+            for index, title in enumerate(source_titles)
+        ):
+            return ()
     anchor_indices = [
         index for index, title in enumerate(source_titles)
         if title == spotify_titles[index] and source_counts[title] == spotify_counts[title] == 1
         and not re.fullmatch(r"(?:intro|outro|interlude|untitled|track)(?:[\s.#_-]*\d+)?", title)
         and any(character.isalpha() for character in title)
-        and spotify_tracks[index].artist_credits_complete and spotify_album_track_is_usable(spotify_tracks[index])
+        and spotify_tracks[index].artist_credits_complete
+        and (strict or spotify_album_track_is_usable(spotify_tracks[index]))
     ]
-    aligned: list[tuple[PlaylistTrack, SpotifyTrackCandidate]] = []
+    aligned: list[SpotifyAlbumPosition] = []
     for index, (row, track) in enumerate(zip(source_tracks, spotify_tracks)):
-        if not track.artist_credits_complete or not spotify_album_track_is_usable(track):
+        if not track.artist_credits_complete or (not strict and not spotify_album_track_is_usable(track)):
             continue
-        candidate = SpotifyTrackCandidate(track.uri, track.name, track.artists, album.name, album.album_id)
-        if catalogue_spelling_strategy(row.track_name, source_credit_names(row.artist_name), candidate) != CATALOGUE_SPELLING_STRATEGY:
-            continue
+        candidate = SpotifyTrackCandidate(
+            track.uri, track.name, track.artists, album.name, album.album_id,
+            is_playable=track.is_playable if strict else None,
+        )
         source, spotify = source_credits[index], spotify_credits[index]
+        strategy = catalogue_spelling_strategy(row.track_name, source_credit_names(row.artist_name), candidate)
+        if strict:
+            # An aligned exact title can be a rival on a second independently supported edition.
+            if not source or source != spotify or (
+                source_titles[index] != spotify_titles[index] and strategy != CATALOGUE_SPELLING_STRATEGY
+            ):
+                continue
+        elif strategy != CATALOGUE_SPELLING_STRATEGY:
+            continue
         if sum(
             offset != index and bool(source_credits[offset]) and (
                 source_credits[offset] == spotify_credits[offset] if source == spotify
@@ -493,6 +799,7 @@ def album_candidates_from_track_candidates(
                 name=candidate.album_name,
                 artists=candidate.artists,
                 total_tracks=0,
+                has_complete_album_metadata=False,
             ),
         )
     return tuple(candidates_by_album_id.values())
@@ -826,6 +1133,7 @@ def album_track_match_decision(
         artists=spotify_track.artists,
         album_name=album.name,
         album_id=album.album_id,
+        is_playable=spotify_track.is_playable if match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY else None,
     )
     return TrackMatchDecision(
         track=source_track,

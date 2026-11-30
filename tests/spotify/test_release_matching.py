@@ -8,7 +8,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIRECTORY = PROJECT_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIRECTORY))
 
-from publishers.spotify.client import parse_album_track_page
+from discogs_tracklists import DiscogsTrack, ReleaseTracklistLookup
+from publishers.spotify.client import parse_album_track_page, parse_search_album_items
 from publishers.spotify.matching import PlaylistTrack, SpotifyTrackCandidate
 from publishers.spotify.match_cache import (
     MATCHER_VERSION,
@@ -108,7 +109,277 @@ class FakeAlbumLookupClient:
         return self.tracks_by_album_id[album_id]
 
 
+class CoveredAlbumLookupClient(FakeAlbumLookupClient):
+    def __init__(
+        self,
+        candidates: tuple[SpotifyAlbumCandidate, ...],
+        tracks_by_album_id: dict[str, tuple[SpotifyAlbumTrack, ...]],
+        *,
+        focused_candidates: tuple[SpotifyAlbumCandidate, ...] = (),
+        broad_complete: bool = True,
+        focused_complete: bool = True,
+        incomplete_listings: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(candidates, tracks_by_album_id)
+        self.focused_candidates = focused_candidates
+        self.broad_complete = broad_complete
+        self.focused_complete = focused_complete
+        self.incomplete_listings = incomplete_listings
+
+    def search_albums_with_coverage(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], bool]:
+        if ' artist:"' in query:
+            self.searches.append((access_token, query, limit))
+            return self.focused_candidates, self.focused_complete
+        return self.search_albums(access_token, query, limit), self.broad_complete
+
+    def search_albums_with_page_evidence(
+        self, access_token: str, query: str, limit: int = 10,
+    ) -> tuple[tuple[SpotifyAlbumCandidate, ...], str]:
+        candidates, complete = self.search_albums_with_coverage(access_token, query, limit)
+        return candidates, "complete" if complete else "truncated"
+
+    def get_album_tracks_with_coverage(
+        self, access_token: str, album_id: str,
+    ) -> tuple[tuple[SpotifyAlbumTrack, ...], bool]:
+        return self.get_album_tracks(access_token, album_id), album_id not in self.incomplete_listings
+
+
+def complete_pressing(rows: tuple[PlaylistTrack, ...], release_artist: str) -> ReleaseTracklistLookup:
+    return ReleaseTracklistLookup(
+        rows[0].release_id, release_artist, rows[0].album_name, "",
+        tuple(DiscogsTrack(f"A{row.track_number}", row.track_name, row.artist_name) for row in rows), (),
+    )
+
+
 class SpotifyReleaseMatchingTests(unittest.TestCase):
+    def test_artist_scoped_release_lookup_finds_edition_within_five_fetches(self) -> None:
+        titles = ("Distant Shore", "Nightfall", "Ínner Light", "Low Echo", "Still Water", "New Dawn", "High Tide")
+        rows = tuple(
+            source_track(index, title, "Example Artist, Guest" if index == 4 else "Example Artist")
+            for index, title in enumerate(titles, start=1)
+        )
+        album = replace(album_candidate("right-edition"), total_tracks=7)
+        tracks = tuple(
+            album_track(index, {3: "Inner Light", 5: "Stíll Water"}.get(index, title),
+                        ("Example Artist", "Guest") if index == 4 else ("Example Artist",))
+            for index, title in enumerate(titles, start=1)
+        )
+        namesakes = tuple(
+            replace(album_candidate(f"namesake-{index}"), artists=(f"Other Artist {index}",))
+            for index in range(1, 6)
+        )
+        hint = SpotifyTrackCandidate("spotify:track:3", "Inner Light", ("Example Artist",), album.name, album.album_id)
+        for hints in ((), (hint,)):
+            with self.subTest(hints=bool(hints)):
+                client = CoveredAlbumLookupClient(
+                    namesakes, {item.album_id: () for item in namesakes} | {album.album_id: tracks},
+                    focused_candidates=(album,), broad_complete=False,
+                )
+                result = resolve_release_with_album(
+                    rows, client, "access-token", fallback_track_candidates=hints,
+                    source_tracklist=complete_pressing(rows, "Example Artist"),
+                )
+
+                self.assertEqual(result.search_count, 2)
+                self.assertEqual(client.searches, [
+                    ("access-token", 'album:"Numbers and Colours"', 10),
+                    ("access-token", 'album:"Numbers and Colours" artist:"Example Artist"', 10),
+                ])
+                self.assertLessEqual(len(client.album_track_requests), 5)
+                self.assertIn(("access-token", "right-edition"), client.album_track_requests)
+                self.assertEqual(len(client.album_track_requests), len(set(client.album_track_requests)))
+                self.assertEqual(
+                    [(row.track_number, candidate.album_id, candidate.uri)
+                     for row, candidate in result.strict_spelling_positions],
+                    [("3", "right-edition", "spotify:track:3"), ("5", "right-edition", "spotify:track:5")],
+                )
+
+    def test_joined_credit_requires_one_complete_ordered_album(self) -> None:
+        rows = tuple(source_track(index, f"Sound {index}", "North & Vale") for index in range(1, 9))
+        artists = ("North", "Vale")
+        album = replace(album_candidate(), artists=artists, total_tracks=8)
+        tracks = tuple(album_track(index, f"Sound {index}", artists) for index in range(1, 9))
+        pressing = complete_pressing(rows, "North & Vale")
+        unrelated_single = SpotifyTrackCandidate(
+            "spotify:track:single", "Sound 1", artists, "Sound 1", "single-edition",
+        )
+        client = CoveredAlbumLookupClient((album,), {album.album_id: tracks})
+        result = resolve_release_with_album(
+            rows, client, "access-token", source_tracklist=pressing, fallback_track_candidates=(unrelated_single,),
+        )
+
+        self.assertEqual(result.search_count, 1)
+        self.assertEqual([decision.spotify_uri for decision in result.decisions],
+                         [f"spotify:track:{index}" for index in range(1, 9)])
+        self.assertEqual({decision.match_strategy for decision in result.decisions}, {"album_joined_credit"})
+
+        rival = replace(album_candidate("other-edition"), artists=artists, total_tracks=8)
+        rival_tracks = tuple(replace(track, uri=f"spotify:track:rival{track.track_number}") for track in tracks)
+        malformed_credits = {"artist_credits_complete": False}
+        cases = (
+            ("unrelated band", (replace(album, artists=("North and Vale",)),), tracks, pressing, ()),
+            ("reversed", (album,), (replace(tracks[0], artists=artists[::-1]), *tracks[1:]), pressing, ()),
+            ("missing credit", (album,), (replace(tracks[0], artists=("North",)), *tracks[1:]), pressing, ()),
+            ("extra credit", (album,), (replace(tracks[0], artists=(*artists, "Guest")), *tracks[1:]), pressing, ()),
+            ("partial track credit", (album,), (replace(tracks[0], **malformed_credits), *tracks[1:]), pressing, ()),
+            ("duplicate URI", (album,), (replace(tracks[0], uri=tracks[1].uri), *tracks[1:]), pressing, ()),
+            ("duplicate title", (album,), (replace(tracks[0], name=tracks[1].name), *tracks[1:]), pressing, ()),
+            ("swapped positions", (album,), (tracks[1], tracks[0], *tracks[2:]), pressing, ()),
+            ("noncontiguous tracks", (album,), (*tracks[:-1], replace(tracks[-1], track_number=9)), pressing, ()),
+            ("version suffix", (album,), (replace(tracks[0], name="Sound 1 (Remix)"), *tracks[1:]), pressing, ()),
+            ("partial pressing", (album,), tracks, replace(pressing, tracks=pressing.tracks[:-1]), ()),
+            ("second edition", (album, rival), tracks, pressing, ()),
+            ("unassessed hint", (album,), tracks, pressing, (
+                replace(unrelated_single, album_name=album.name, album_id=rival.album_id),
+            )),
+        )
+        for label, candidates, observed_tracks, source_pressing, hints in cases:
+            with self.subTest(evidence=label):
+                client = CoveredAlbumLookupClient(
+                    candidates, {album.album_id: observed_tracks, rival.album_id: rival_tracks},
+                )
+                result = resolve_release_with_album(
+                    rows, client, "access-token", source_tracklist=source_pressing,
+                    fallback_track_candidates=hints,
+                )
+                self.assertEqual(result.decisions, ())
+
+    def test_joined_credit_distinguishes_listing_playability_from_release_structure(self) -> None:
+        rows = tuple(source_track(index, f"Sound {index}", "North & Vale") for index in range(1, 4))
+        album = replace(album_candidate(), artists=("North", "Vale"), total_tracks=3)
+        tracks = tuple(album_track(index, f"Sound {index}", album.artists, is_playable=playable)
+                       for index, playable in enumerate((True, None, False), start=1))
+        client = CoveredAlbumLookupClient((album,), {album.album_id: tracks})
+
+        result = resolve_release_with_album(rows, client, "access-token",
+                                            source_tracklist=complete_pressing(rows, "North & Vale"))
+
+        self.assertEqual([(decision.spotify_uri, decision.candidate.is_playable if decision.candidate else None)
+                          for decision in result.decisions],
+                         [("spotify:track:1", True), ("spotify:track:2", None), ("spotify:track:3", False)])
+
+    def test_literal_artist_edition_competes_with_split_credit(self) -> None:
+        rows = tuple(source_track(index, f"Sound {index}", "North & Vale") for index in range(1, 4))
+        split = replace(album_candidate(), artists=("North", "Vale"), total_tracks=3)
+        literal = replace(album_candidate("literal-edition"), artists=("North & Vale",), total_tracks=3)
+        split_tracks = tuple(album_track(index, f"Sound {index}", split.artists) for index in range(1, 4))
+        literal_tracks = tuple(replace(album_track(index, f"Sound {index}", literal.artists),
+                                       uri=f"spotify:track:literal{index}") for index in range(1, 4))
+        client = CoveredAlbumLookupClient(
+            (split, literal), {split.album_id: split_tracks, literal.album_id: literal_tracks},
+        )
+
+        result = resolve_release_with_album(rows, client, "access-token",
+                                            source_tracklist=complete_pressing(rows, "North & Vale"))
+
+        self.assertEqual([decision.spotify_uri for decision in result.decisions],
+                         [f"spotify:track:literal{index}" for index in range(1, 4)])
+        self.assertEqual({decision.match_strategy for decision in result.decisions}, {ALBUM_EXACT_TRACK_MATCH_STRATEGY})
+
+    def test_release_proof_holds_when_search_and_listing_evidence_cannot_exclude_rivals(self) -> None:
+        rows = tuple(source_track(index, f"Sound {index}", "North & Vale") for index in range(1, 4))
+        album = replace(album_candidate(), artists=("North", "Vale"), total_tracks=3)
+        tracks = tuple(album_track(index, f"Sound {index}", album.artists) for index in range(1, 4))
+        pressing = complete_pressing(rows, "North & Vale")
+        other = replace(album_candidate("other-edition"), artists=("Other",), total_tracks=3)
+        clients = {
+            "truncated scoped page": CoveredAlbumLookupClient(
+                (other,), {other.album_id: (), album.album_id: tracks}, focused_candidates=(album,),
+                focused_complete=False, broad_complete=False,
+            ),
+            "same ID metadata conflict": CoveredAlbumLookupClient(
+                (replace(album, total_tracks=4),), {album.album_id: tracks}, focused_candidates=(album,),
+                broad_complete=False,
+            ),
+            "partial rival album credits": CoveredAlbumLookupClient(
+                (album, replace(other, artist_credits_complete=False)), {album.album_id: tracks, other.album_id: ()},
+            ),
+            "incomplete album listing": CoveredAlbumLookupClient(
+                (album,), {album.album_id: tracks}, incomplete_listings=(album.album_id,),
+            ),
+            "more plausible albums than can be assessed": CoveredAlbumLookupClient(
+                (album, *(replace(album, album_id=f"rival{index}", uri=f"spotify:album:rival{index}")
+                          for index in range(1, 6))), {album.album_id: tracks},
+            ),
+        }
+        for label, client in clients.items():
+            with self.subTest(evidence=label):
+                result = resolve_release_with_album(rows, client, "access-token", source_tracklist=pressing)
+                self.assertEqual(result.decisions, ())
+                self.assertLessEqual(len(client.album_track_requests), 5)
+
+    def test_complete_focused_search_does_not_rehabilitate_malformed_broad_album_metadata(self) -> None:
+        rows = tuple(source_track(index, f"Sound {index}", "North & Vale") for index in range(1, 4))
+        album = replace(album_candidate(), artists=("North", "Vale"), total_tracks=3)
+        tracks = tuple(album_track(index, f"Sound {index}", album.artists) for index in range(1, 4))
+        pressing = complete_pressing(rows, "North & Vale")
+        broad_item = {
+            "id": album.album_id,
+            "uri": album.uri,
+            "name": album.name,
+            "artists": [{"name": artist} for artist in album.artists],
+            "total_tracks": album.total_tracks,
+        }
+        cases = {
+            "winner's count as a string": {"total_tracks": "3"},
+            "rival's count as a string": {
+                "id": "other-edition", "uri": "spotify:album:other-edition",
+                "artists": [{"name": "Other"}], "total_tracks": "3",
+            },
+            "missing ID": {"id": None},
+            "missing title": {"name": None},
+        }
+        for label, fields in cases.items():
+            with self.subTest(evidence=label):
+                malformed_broad_candidates = parse_search_album_items([broad_item | fields], include_partial=True)
+                client = CoveredAlbumLookupClient(
+                    malformed_broad_candidates, {album.album_id: tracks, "other-edition": ()},
+                    focused_candidates=(album,), broad_complete=False,
+                )
+
+                result = resolve_release_with_album(rows, client, "access-token", source_tracklist=pressing)
+
+                self.assertEqual(result.search_count, 2)
+                self.assertEqual(result.decisions, ())
+                self.assertIn("incomplete album metadata", result.diagnostic)
+
+    def test_focused_album_does_not_supply_loose_positional_fallback_via_cached_hint(self) -> None:
+        rows = (source_track(1, "Opening Signal"), source_track(2, "Unrelated Source"), source_track(3, "Last Signal"))
+        album = replace(album_candidate(), total_tracks=3)
+        tracks = (album_track(1, "Opening Signal"), album_track(2, "Unrelated Result"), album_track(3, "Last Signal"))
+        client = CoveredAlbumLookupClient((), {album.album_id: tracks}, focused_candidates=(album,))
+        hint = SpotifyTrackCandidate("spotify:track:1", "Opening Signal", album.artists, album.name, album.album_id)
+
+        result = resolve_release_with_album(
+            rows, client, "access-token", fallback_track_candidates=(hint,),
+            source_tracklist=complete_pressing(rows, "Example Artist"),
+        )
+
+        self.assertEqual([decision.spotify_uri for decision in result.decisions], ["spotify:track:1", "spotify:track:3"])
+        self.assertEqual(client.album_track_requests, [("access-token", album.album_id)])
+
+    def test_album_search_callback_counts_failed_focused_dispatch(self) -> None:
+        class FailedFocusedClient(CoveredAlbumLookupClient):
+            def search_albums_with_coverage(
+                self, access_token: str, query: str, limit: int = 10,
+            ) -> tuple[tuple[SpotifyAlbumCandidate, ...], bool]:
+                if ' artist:"' in query:
+                    raise TimeoutError("failed focused search")
+                return super().search_albums_with_coverage(access_token, query, limit)
+
+        rows = tuple(source_track(index, f"Sound {index}") for index in range(1, 4))
+        dispatches: list[str] = []
+
+        with self.assertRaisesRegex(TimeoutError, "failed focused search"):
+            resolve_release_with_album(
+                rows, FailedFocusedClient((), {}), "access-token",
+                source_tracklist=complete_pressing(rows, "Example Artist"),
+                on_search=lambda: dispatches.append("dispatch"),
+            )
+        self.assertEqual(len(dispatches), 2)
+
     def test_album_position_cannot_select_an_arranged_composer_title(self) -> None:
         tracks = (source_track(1, "Northern Lights", "Ayla Reed"), source_track(2, "Canon / Largo", "Ayla Reed"),
                   source_track(3, "Silver Lake", "Ayla Reed"))

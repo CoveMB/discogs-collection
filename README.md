@@ -597,14 +597,21 @@ nonempty album name are eligible. Single tracks, two-track releases, missing
 release IDs, and inconsistent album names go straight to the track search
 ladder.
 
-An eligible release gets one exact-name album search. The publisher ignores
+An eligible release starts with an exact-name album search. The publisher ignores
 results whose normalized album name differs from the source. Spaces between a
 letter and a number do not affect this comparison, so `Chroma000` and
 `CHROMA 000` share an album key. The same narrow spacing rule applies to title
 anchors inside a validated album. Other word differences still fail. The
-publisher fetches track lists when one to five matching candidates remain.
-More than five matching candidates are treated as too broad, so the publisher
-skips the album fetch and uses track search instead.
+publisher fetches at most five distinct album tracklists. When namesakes crowd
+the results, the publisher can also search by album and credited artist. A
+complete Discogs pressing and complete Spotify results let it check plausible
+editions within the same five-tracklist limit.
+
+For a credit such as `North & Vale`, Spotify may list North and Vale as two
+artists. The publisher accepts the separate credits when one edition has both
+artists in order on the album and every track, with the same titles in the same
+positions as the full pressing. Each selected track must also be playable.
+Conflicting editions stay in review.
 
 The publisher validates each fetched album as a sequence before using its
 positions. It requires at least two exact title and full artist-set matches in
@@ -728,7 +735,12 @@ For a title with `and` or `&`, the publisher checks the surrounding text and
 full credits. A short spelling difference in an artist or title, such as
 an omitted accent, needs stronger evidence. The publisher checks the track's
 position on a complete release, using two other matching titles and
-corresponding credits. The recording review command can verify spelling
+corresponding credits. When broad text searches return more hits than Spotify
+shows on the first page, both the track/artist/album and track/artist searches
+must independently identify the same recording at that position. Append reports
+that URI as already present if the playlist contains it and its known metadata
+agrees. If it is absent, the preview lists it under tracks to add.
+The recording review command can verify spelling
 differences when a complete release is unavailable.
 
 After ordinary searches miss, the publisher can check up to three pages of a
@@ -785,6 +797,11 @@ run after this update can spend its search budget rechecking older misses,
 ambiguities and matches that depended on older text comparison. Valid cached
 matches remain reusable, and colliding source rows can retain separate decisions.
 Album cache records keep the Spotify album ID and the match strategy for audit.
+Each new invocation rechecks the release evidence for a joined credit or a
+spelling resolved through those two targeted searches. Continuous append can
+reuse verified evidence between passes while rereading the target playlist.
+If a small per-run limit is spent rechecking the same early releases on each
+restart, use `--continuous` or increase `--max-new-searches-per-run`.
 For a resolved edition tie, the cache keeps the chosen URI and every proven
 copy. The publisher checks the current matcher version and the source title,
 artist credits, and album name before reusing that evidence for matching,

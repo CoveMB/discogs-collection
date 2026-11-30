@@ -14,6 +14,7 @@ from publishers.spotify.matching import (
     ALPHANUMERIC_SPACING_MATCH_STRATEGY,
     AMBIGUOUS,
     CATALOGUE_RECORDING_STRATEGIES,
+    CATALOGUE_SPELLING_STRATEGY,
     COMPOSER_PREFIX_STRATEGY,
     CONSTRAINED_TYPO_MATCH_REASON_PREFIX,
     MANUAL_URI_ONLY_MATCH_STRATEGY,
@@ -48,6 +49,7 @@ from publishers.spotify.matching import (
 from publishers.spotify.release_matching import (
     ALBUM_ALPHANUMERIC_SPACING_MATCH_STRATEGY,
     ALBUM_EXACT_TRACK_MATCH_STRATEGY,
+    ALBUM_JOINED_CREDIT_MATCH_STRATEGY,
     ALBUM_POSITION_MATCH_STRATEGY,
     TRACK_CANDIDATE_ALBUM_ALPHANUMERIC_MATCH_STRATEGY,
     TRACK_CANDIDATE_ALBUM_EXACT_MATCH_STRATEGY,
@@ -59,7 +61,7 @@ from shared.text import clean_cell
 
 MATCH_CACHE_SCHEMA_VERSION = 1
 MATCH_CACHE_RECORD_TYPE = "spotify_track_match_cache"
-MATCHER_VERSION = 16
+MATCHER_VERSION = 17
 RECORDING_COHORT_STRATEGIES = CATALOGUE_RECORDING_STRATEGIES | {
     SAME_RECORDING_EDITION_MATCH_STRATEGY, REPEATED_PERFORMER_CREDIT_STRATEGY,
 }
@@ -276,6 +278,9 @@ def cached_track_match(
             is_manual=True,
         )
     if match_status == MATCHED:
+        # A disk record cannot attest to today's album structure or scoped searches.
+        if release_match_needs_live_proof(record):
+            return None
         if (
             not _strict_album_recovery_applies_to(track, record)
             or not automatic_positive_is_usable(track, record)
@@ -291,6 +296,14 @@ def cached_track_match(
             return None
         return cached_review_decision(track, cache_key, record, match_status, seen_at=seen_at)
     return None
+
+
+def release_match_needs_live_proof(record: Mapping[str, object]) -> bool:
+    if record.get("match_status") != MATCHED:
+        return False
+    return record.get("match_strategy") == ALBUM_JOINED_CREDIT_MATCH_STRATEGY or (
+        record.get("match_strategy") == CATALOGUE_SPELLING_STRATEGY and record.get("spelling_coverage") != "search"
+    )
 
 
 def automatic_positive_is_usable(track: PlaylistTrack, record: Mapping[str, object]) -> bool:
@@ -407,6 +420,7 @@ def cached_matched_track(
             strict_album_recovery=match_status == MATCHED and record.get(STRICT_ALBUM_RECOVERY_FIELD) is True,
             title_search_complete=record.get("title_search_complete") is True,
             composer_coverage=clean_cell(record.get("composer_coverage")),
+            spelling_coverage=clean_cell(record.get("spelling_coverage")),
         ),
         is_manual=match_status == "manual",
     )
@@ -564,6 +578,8 @@ def cached_recording_edition_cohort(
 ) -> tuple[SpotifyTrackCandidate, ...]:
     strategy = clean_cell(record.get("match_strategy"))
     repeated_credit = strategy == REPEATED_PERFORMER_CREDIT_STRATEGY
+    if strategy == CATALOGUE_SPELLING_STRATEGY and record.get("spelling_coverage") != "search":
+        return ()
     catalogue_recovery = strategy in CATALOGUE_RECORDING_STRATEGIES
     if repeated_credit or catalogue_recovery:
         if cache_record_matcher_version(record) != MATCHER_VERSION or not automatic_source_matches(track, record):
@@ -637,6 +653,8 @@ def album_lookup_candidates_from_cache_record(
         return ()
     match_status = clean_cell(record.get("match_status"))
     if match_status == MATCHED:
+        if release_match_needs_live_proof(record):
+            return ()
         if not automatic_positive_is_usable(track, record):
             return ()
         if clean_cell(record.get("match_strategy")) in RECORDING_COHORT_STRATEGIES:
@@ -784,7 +802,7 @@ def cache_track_match(
             match_strategy = CONSTRAINED_TYPO_MATCH_STRATEGY
         if match_strategy:
             record["match_strategy"] = match_strategy
-        if decision.strict_album_recovery:
+        if decision.strict_album_recovery or match_strategy == ALBUM_JOINED_CREDIT_MATCH_STRATEGY or decision.spelling_coverage == "scoped_album":
             record[STRICT_ALBUM_RECOVERY_FIELD] = True
         if match_strategy == REPEATED_PERFORMER_CREDIT_STRATEGY:
             record["repeated_credit_candidate_count"] = len(decision.review_candidates)
@@ -795,6 +813,8 @@ def cache_track_match(
             record["title_search_complete"] = True
         if decision.composer_coverage:
             record["composer_coverage"] = decision.composer_coverage
+        if decision.spelling_coverage:
+            record["spelling_coverage"] = decision.spelling_coverage
         if match_strategy in RECORDING_COHORT_STRATEGIES:
             record["review_candidates"] = [
                 spotify_candidate_cache_record(candidate) for candidate in decision.review_candidates
@@ -802,6 +822,7 @@ def cache_track_match(
         if match_strategy in {
             ALPHANUMERIC_SPACING_MATCH_STRATEGY,
             ALBUM_ALPHANUMERIC_SPACING_MATCH_STRATEGY,
+            ALBUM_JOINED_CREDIT_MATCH_STRATEGY,
             CONSTRAINED_TYPO_MATCH_STRATEGY,
             ALBUM_POSITION_MATCH_STRATEGY,
             SAME_RECORDING_EDITION_MATCH_STRATEGY,

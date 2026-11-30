@@ -12,6 +12,7 @@ from publishers.spotify.client import (
     HttpRequest,
     HttpResponse,
     SpotifyAlbumCandidate,
+    SpotifyAlbumLookupError,
     SpotifyAlbumTrack,
     SpotifyPlaylist,
     SpotifyPlaylistItem,
@@ -21,6 +22,7 @@ from publishers.spotify.client import (
     SpotifyRateLimitRetriesExhaustedError,
     SpotifyRetryPolicy,
     SpotifyTrackCandidate,
+    SpotifyTrackNotFoundError,
 )
 
 
@@ -333,9 +335,113 @@ class SpotifyClientTests(unittest.TestCase):
                     name="Numbers and Colours",
                     artists=("Example Artist",),
                     total_tracks=6,
+                    has_complete_album_metadata=False,
                 ),
             ),
         )
+
+    def test_scoped_album_search_preserves_complete_credits_and_paging(self):
+        album = {
+            "id": "edition1", "uri": "spotify:album:edition1", "name": "Signals",
+            "artists": [{"name": "North"}, {"name": "East"}], "total_tracks": 7,
+        }
+        page = {"items": [album], "offset": 0, "limit": 1, "total": 1, "next": None}
+        query = 'album:"Signals" artist:"North"'
+
+        for label, response_page, complete, artists, credits_complete in (
+            ("complete", page, True, ("North", "East"), True),
+            ("partial credits", {**page, "items": [{**album, "artists": [{"name": "North"}, {}]}]},
+             True, ("North",), False),
+            ("truncated", {**page, "total": 2, "next": "https://api.spotify.com/v1/search?offset=1"},
+             False, ("North", "East"), True),
+            ("wrong limit", {**page, "limit": 10}, False, ("North", "East"), True),
+            ("missing next", {field: value for field, value in page.items() if field != "next"},
+             False, ("North", "East"), True),
+            ("conflicting identity", {**page, "items": [{**album, "uri": "spotify:album:another"}]},
+             False, ("North", "East"), True),
+            ("invalid declared count", {**page, "items": [{**album, "total_tracks": "7"}]},
+             False, ("North", "East"), True),
+        ):
+            with self.subTest(label=label):
+                def transport(request):
+                    self.assertEqual(
+                        request.url,
+                        "https://api.spotify.com/v1/search?q=album%3A%22Signals%22+artist%3A%22North%22"
+                        "&type=album&limit=1",
+                    )
+                    return HttpResponse(200, {}, json.dumps({"albums": response_page}))
+
+                client = SpotifyClient(transport=transport)
+                candidates, covered = client.search_albums_with_coverage("access-token", query, limit=1)
+                self.assertEqual(covered, complete)
+                self.assertEqual(len(candidates), 1)
+                self.assertEqual(
+                    (candidates[0].album_id, candidates[0].artists, candidates[0].artist_credits_complete),
+                    ("edition1", artists, credits_complete),
+                )
+
+    def test_search_albums_with_coverage_preserves_partial_catalogue_observations(self):
+        album = {
+            "id": "edition1", "uri": "spotify:album:edition1", "name": "Signals",
+            "artists": [{"name": "North"}], "total_tracks": 7,
+        }
+        for label, item, ordinarily_visible in (
+            ("signed ID", {**album, "id": "+7", "uri": "spotify:album:+7"}, True),
+            ("empty ID", {**album, "id": ""}, False),
+            ("missing ID", {field: value for field, value in album.items() if field != "id"}, False),
+            ("missing title", {field: value for field, value in album.items() if field != "name"}, False),
+            ("coerced cardinality", {**album, "total_tracks": "7"}, True),
+        ):
+            with self.subTest(label=label):
+                page = {"items": [item], "offset": 0, "limit": 1, "total": 1, "next": None}
+                client = SpotifyClient(
+                    transport=lambda request: HttpResponse(200, {}, json.dumps({"albums": page})),
+                )
+                candidates, complete = client.search_albums_with_coverage("access-token", "Signals", limit=1)
+                self.assertFalse(complete)
+                self.assertEqual(len(candidates), 1)
+                self.assertFalse(candidates[0].has_complete_album_metadata)
+                self.assertTrue(candidates[0].artist_credits_complete)
+                self.assertEqual(candidates[0].artists, ("North",))
+                self.assertEqual(
+                    client.search_albums("access-token", "Signals", limit=1),
+                    candidates if ordinarily_visible else (),
+                )
+
+    def test_search_tracks_with_page_evidence_distinguishes_truncated_from_invalid(self):
+        track = {
+            "id": "light", "uri": "spotify:track:light", "name": "After Light",
+            "artists": [{"name": "North"}], "album": {"id": "edition1", "name": "Signals"},
+            "is_playable": True,
+        }
+        complete = {"items": [track], "offset": 0, "limit": 1, "total": 1, "next": None}
+        truncated = {**complete, "total": 2, "next": "https://api.spotify.com/v1/search?offset=1"}
+        for label, page, limit, expected, expected_uris in (
+            ("complete", complete, 1, "complete", ("spotify:track:light",)),
+            ("truncated", truncated, 1, "truncated", ("spotify:track:light",)),
+            ("empty", {**complete, "items": [], "total": 0}, 1, "complete", ()),
+            ("missing limit", {field: value for field, value in truncated.items() if field != "limit"},
+             1, "invalid", ("spotify:track:light",)),
+            ("boolean limit", {**truncated, "limit": True}, 1, "invalid", ("spotify:track:light",)),
+            ("wrong offset", {**truncated, "offset": 1}, 1, "invalid", ("spotify:track:light",)),
+            ("non-numeric total", {**truncated, "total": "2"}, 1, "invalid", ("spotify:track:light",)),
+            ("no next despite total", {**truncated, "next": None}, 1, "invalid", ("spotify:track:light",)),
+            ("next despite total", {**truncated, "total": 1}, 1, "invalid", ("spotify:track:light",)),
+            ("wrong next offset", {**truncated, "next": "https://api.spotify.com/v1/search?offset=2"},
+             1, "invalid", ("spotify:track:light",)),
+            ("dropped item", {**complete, "limit": 2, "total": 2, "items": [track, {}]},
+             2, "invalid", ("spotify:track:light",)),
+            ("partial credits", {**complete, "items": [{**track, "artists": [{"name": "North"}, {}]}]},
+             1, "invalid", ("spotify:track:light",)),
+            ("conflicting identity", {**complete, "items": [{**track, "id": "different"}]},
+             1, "invalid", ("spotify:track:light",)),
+        ):
+            with self.subTest(label=label):
+                client = SpotifyClient(transport=lambda request: HttpResponse(200, {}, json.dumps({"tracks": page})))
+                candidates, evidence = client.search_tracks_with_page_evidence("access-token", "After Light", limit)
+                self.assertEqual(evidence, expected)
+                self.assertEqual(tuple(candidate.uri for candidate in candidates), expected_uris)
+                self.assertEqual(client.request_control.request_count, 1)
 
     def test_search_parses_optional_edition_evidence(self):
         candidate_fields = (
@@ -435,6 +541,108 @@ class SpotifyClientTests(unittest.TestCase):
         self.assertIn("/albums/album%2Fone/tracks?", captured_requests[0].url)
         self.assertIn("offset=0", captured_requests[0].url)
         self.assertIn("offset=50", captured_requests[1].url)
+
+    def test_get_album_tracks_with_coverage_checks_every_page(self):
+        items = [
+            {"id": f"song{number}", "uri": f"spotify:track:song{number}", "name": f"Track {number}",
+             "artists": [{"name": "North"}], "disc_number": 1, "track_number": number}
+            for number in range(1, 53)
+        ]
+        first = {
+            "items": items[:50], "offset": 0, "limit": 50, "total": 51,
+            "next": "https://api.spotify.com/v1/albums/edition1/tracks?offset=50&limit=50",
+        }
+        last = {"items": items[50:51], "offset": 50, "limit": 50, "total": 51, "next": None}
+        for label, first_page, last_page, complete, count in (
+            ("complete", first, last, True, 51),
+            ("skipped offset", {**first, "next": "https://api.spotify.com/v1/albums/edition1/tracks?offset=51"},
+             last, False, 51),
+            ("changing total", first, {**last, "items": items[50:], "total": 52}, False, 52),
+            ("missing terminal link", first, {field: value for field, value in last.items() if field != "next"},
+             False, 51),
+            ("dropped item", first, {**last, "items": [{}]}, False, 50),
+            ("invalid position", first, {**last, "items": [{**items[50], "track_number": "51"}]}, False, 51),
+            ("conflicting identity", first, {**last, "items": [{**items[50], "id": "different"}]}, False, 51),
+            ("restricted track", first, {**last, "items": [{**items[50], "restrictions": {"reason": "market"}}]},
+             True, 51),
+        ):
+            with self.subTest(label=label):
+                requests = []
+                pages = iter((first_page, last_page))
+
+                def transport(request):
+                    requests.append(request.url)
+                    return HttpResponse(200, {}, json.dumps(next(pages)))
+
+                tracks, covered = SpotifyClient(transport=transport).get_album_tracks_with_coverage("access-token", "edition1")
+                self.assertEqual((covered, len(tracks)), (complete, count))
+                self.assertEqual(requests, [
+                    "https://api.spotify.com/v1/albums/edition1/tracks?limit=50&offset=0",
+                    "https://api.spotify.com/v1/albums/edition1/tracks?limit=50&offset=50",
+                ])
+                self.assertEqual(tracks[0].uri, "spotify:track:song1")
+                self.assertEqual(tracks[-1].uri, f"spotify:track:song{count}")
+                self.assertIs(tracks[-1].is_playable, False if label == "restricted track" else None)
+
+    def test_get_album_tracks_with_coverage_propagates_malformed_items(self):
+        for items in (None, {}):
+            with self.subTest(items=items):
+                payload = {"items": items, "offset": 0, "limit": 50, "total": 0, "next": None}
+                client = SpotifyClient(
+                    transport=lambda request: HttpResponse(200, {}, json.dumps(payload)),
+                )
+                with self.assertRaises(SpotifyAlbumLookupError):
+                    client.get_album_tracks_with_coverage("access-token", "edition1")
+
+    def test_track_lookup_distinguishes_not_found_from_operational_errors(self):
+        from publishers.spotify.request_control import SpotifyRequestControl
+
+        for continuous in (False, True):
+            for status in (404, 503):
+                with self.subTest(continuous=continuous, status=status):
+                    client = SpotifyClient(
+                        transport=lambda request: HttpResponse(status, {}, "BODY_SENTINEL"),
+                        request_control=SpotifyRequestControl(continuous=continuous),
+                    )
+                    with self.assertRaises(SpotifyApiError) as caught:
+                        client.get_track_observation("access-token", "light")
+                    expected_error = SpotifyTrackNotFoundError if status == 404 else SpotifyApiError
+                    self.assertIs(type(caught.exception), expected_error)
+                    self.assertNotIn("BODY_SENTINEL", str(caught.exception))
+                    self.assertEqual(client.request_control.request_count, 1)
+
+    def test_track_lookup_rejects_relinked_and_unavailable_observations(self):
+        track = {
+            "id": "light", "uri": "spotify:track:light", "name": "After Light",
+            "artists": [{"name": "North"}], "album": {"id": "edition1", "name": "Signals"},
+        }
+        relinked = {
+            **track, "id": "replacement", "uri": "spotify:track:replacement", "is_playable": True,
+            "linked_from": {"id": "light", "uri": "spotify:track:light"},
+        }
+        for label, payload, uri, playable in (
+            ("available", {**track, "is_playable": True}, "spotify:track:light", True),
+            ("unknown", track, "spotify:track:light", None),
+            ("local", {**track, "is_local": True, "is_playable": True}, "spotify:track:light", False),
+            ("restricted", {**track, "restrictions": {"reason": "market"}, "is_playable": True},
+             "spotify:track:light", False),
+            ("relinked", relinked, "spotify:track:replacement", False),
+        ):
+            with self.subTest(label=label):
+                client = SpotifyClient(transport=lambda request: HttpResponse(200, {}, json.dumps(payload)))
+                observation = client.get_track_observation("access-token", "light")
+                self.assertEqual((observation.uri, observation.is_playable), (uri, playable))
+
+        for label, payload in (
+            ("different URI", {**relinked, "linked_from": {"id": "someoneelse"}}),
+            ("inconsistent relink", {**relinked, "linked_from": {"id": "light", "uri": "spotify:track:someoneelse"}}),
+            ("malformed credits", {**track, "artists": [{"name": "North"}, {}]}),
+            ("malformed playability", {**track, "is_playable": "true"}),
+        ):
+            with self.subTest(label=label):
+                client = SpotifyClient(transport=lambda request: HttpResponse(200, {}, json.dumps(payload)))
+                with self.assertRaises(SpotifyApiError):
+                    client.get_track_observation("access-token", "light")
 
     def test_lists_current_user_playlists_across_pages(self):
         captured_requests = []

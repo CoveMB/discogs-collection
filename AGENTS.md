@@ -15,7 +15,12 @@ The Spotify publisher preserves Unicode letters and marks. It can recover
 credited composer prefixes, repeated performer suffixes and title conjunctions
 when the full title or credit comparison and recording evidence support them.
 Accent, letter and artist spacing variations need corroboration from an aligned
-complete release or an independently verified recording. After the normal
+complete release or an independently verified recording. For a title spelling
+with incomplete broad search results, both structured track searches must
+identify the same recording on the independently aligned release. A spaced
+ampersand can represent two ordered Spotify artists when the album credits and
+every position on the complete pressing agree. Append compares the verified
+URI and all known playlist metadata before reporting it as present. After the normal
 searches miss, a bounded title-only search can find an exact song and artist
 credit on another release. New automatic choices require playability and
 consistent evidence across competing copies. The publisher rechecks this

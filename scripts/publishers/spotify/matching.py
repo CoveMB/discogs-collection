@@ -168,6 +168,7 @@ class TrackMatchDecision:
     strict_album_recovery: bool = False
     title_search_complete: bool = False
     composer_coverage: str = ""
+    spelling_coverage: str = ""
 
 
 def build_spotify_track_search_query(track: PlaylistTrack) -> str:
