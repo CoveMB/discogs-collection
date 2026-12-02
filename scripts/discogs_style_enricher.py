@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,18 +23,17 @@ from shared.discogs_api import (
     DISCOGS_AUTHENTICATED_RATE_LIMIT,
     DISCOGS_RATE_LIMIT_SAFETY_MARGIN,
     DISCOGS_RATE_LIMIT_WINDOW_SECONDS,
-    DISCOGS_UNAUTHENTICATED_RATE_LIMIT,
     MAX_RETRIES,
+    DiscogsAuthenticationError,
     DiscogsRateLimiter,
     build_headers,
-    default_discogs_rate_limit,
     get_header_value,
     http_get,
     make_http_json_getter,
     parse_int_header,
     parse_retry_after_seconds,
 )
-from shared.cli import console_section, print_cli_summary, run_cli
+from shared.cli import EXPECTED_CLI_ERRORS, console_section, print_cli_summary, run_cli
 from shared.discogs_columns import GENRE_COLUMN, RELEASE_ID_COLUMN, STYLE_COLUMN, move_release_id_to_front
 from shared.files import read_csv_file, write_csv_file, write_json_file
 from shared.progress import ProgressReporter
@@ -592,6 +590,8 @@ def fetch_json_or_note(
 ) -> Mapping[str, object] | None:
     try:
         return get_json(url)
+    except DiscogsAuthenticationError:
+        raise
     except Exception as error:  # noqa: BLE001 - record uncertainty without aborting the batch.
         notes.append(format_source_failure(source_name, error))
         return None
@@ -698,7 +698,7 @@ def update_missing_metadata(
         if progress:
             progress.finish()
         if lookup_executor:
-            lookup_executor.shutdown(wait=True)
+            lookup_executor.shutdown(wait=True, cancel_futures=True)
 
     return EnrichmentSummary(
         total_rows=len(rows),
@@ -899,6 +899,8 @@ def make_cached_lookup(
                 ),
                 looked_up_at=utc_timestamp(),
             )
+        except DiscogsAuthenticationError:
+            raise
         except Exception as error:  # noqa: BLE001 - keep batch runs alive and report uncertainty.
             lookup = ReleaseMetadataLookup(
                 release_id=release_id,
@@ -1169,7 +1171,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cache", type=Path, help="Lookup cache JSON path. Defaults to cache/processing.cache.json under the output CSV folder.")
     parser.add_argument("--seen-terms", type=Path, default=DEFAULT_SEEN_TERMS_PATH, help="Seen Discogs terms JSON path. Defaults to collection/cache/collected.cache.json.")
     parser.add_argument("--no-seen-terms", action="store_true", help="Disable seen Discogs terms tracking for this run.")
-    parser.add_argument("--discogs-token", default=os.environ.get("DISCOGS_TOKEN", ""), help="Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.")
+    parser.add_argument("--discogs-token", help="Discogs personal access token for live lookups. Defaults to DISCOGS_TOKEN in the environment or .env.")
     parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="User-Agent sent to Discogs.")
     parser.add_argument("--timeout-seconds", type=int, default=30, help="HTTP timeout per request.")
     parser.add_argument("--request-interval-seconds", type=float, default=DEFAULT_REQUEST_INTERVAL_SECONDS, help="Minimum delay between Discogs requests. Defaults to header-aware throttling.")
@@ -1243,6 +1245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print_summary,
         argv,
         success_exit_code=enrichment_exit_code,
+        expected_errors=(*EXPECTED_CLI_ERRORS, DiscogsAuthenticationError),
     )
 
 

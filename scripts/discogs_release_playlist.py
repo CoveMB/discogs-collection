@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -16,6 +15,7 @@ import discogs_tracklists as tracklists
 from publishers.spotify import publish_playlist as spotify_publisher
 from publishers.spotify.env import DEFAULT_ENV_PATH, DEFAULT_TOKEN_CACHE_PATH
 from shared.cli import EXPECTED_CLI_ERRORS, run_cli
+from shared.discogs_api import DiscogsAuthenticationError
 from shared.debug_log import DebugLog, build_debug_logger
 from shared.discogs_columns import RELEASE_ID_COLUMN
 from shared.playlist_selection import (
@@ -388,6 +388,7 @@ def run_configured_release_playlist(
             user_agent=args.user_agent,
             timeout_seconds=args.timeout_seconds,
             request_interval_seconds=args.request_interval_seconds,
+            env_path=args.env_file,
         )
         if has_release_ids
         else reject_unexpected_configured_lookup
@@ -463,6 +464,7 @@ def run_release_playlist(args: argparse.Namespace) -> ReleasePlaylistSummary:
         user_agent=args.user_agent,
         timeout_seconds=args.timeout_seconds,
         request_interval_seconds=args.request_interval_seconds,
+        env_path=args.env_file,
     )
     progress = ProgressReporter(label="Exporting release playlist rows") if args.progress else None
     summary = create_release_playlist(
@@ -610,14 +612,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--split-report", type=Path, help="Configured release playlist split report path. Defaults to reports/<timestamp>_configured_release_playlist_splitter.txt.")
     parser.add_argument("--max-rows", type=int, help="Maximum rows per configured split CSV. Overrides workflow config.")
     parser.add_argument("--tracklist-cache", type=Path, default=DEFAULT_TRACKLIST_CACHE_PATH, help="Discogs tracklist cache JSON. Defaults to collection/cache/playlist-tracks.cache.json.")
-    parser.add_argument("--discogs-token", default=os.environ.get("DISCOGS_TOKEN", ""), help="Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.")
+    parser.add_argument("--discogs-token", help="Discogs personal access token for live lookups. Defaults to DISCOGS_TOKEN in the environment or local env file.")
     parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="User-Agent sent to Discogs.")
     parser.add_argument("--timeout-seconds", type=int, default=30, help="HTTP timeout per Discogs request.")
     parser.add_argument("--request-interval-seconds", type=float, default=exporter.DEFAULT_REQUEST_INTERVAL_SECONDS, help="Minimum delay between Discogs requests. Defaults to header-aware throttling.")
     parser.add_argument("--publisher-config", type=Path, default=DEFAULT_PUBLISHER_CONFIG_PATH, help="Publisher JSON config. Defaults to config/publisher.json.")
     parser.add_argument("--publisher", choices=SUPPORTED_PUBLISHERS, help="Publisher override. Omit to use default_publisher from the publisher config.")
     parser.add_argument("--publisher-report", type=Path, help="Spotify publisher report path. Ad-hoc mode defaults to reports/<timestamp>_publish_playlist.txt; configured mode defaults to reports/<timestamp>_configured_release_playlist_publisher.txt.")
-    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="Local env file containing Spotify app settings. Defaults to .env.")
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="Local env file for Discogs and Spotify settings. Defaults to .env.")
     parser.add_argument("--token-cache", type=Path, default=DEFAULT_TOKEN_CACHE_PATH, help="Spotify token cache path.")
     parser.add_argument("--match-cache", type=Path, default=DEFAULT_MATCH_CACHE_PATH, help="Spotify track match cache path.")
     parser.add_argument("--reauthorize", action="store_true", help="Force a fresh Spotify login before running the publisher.")
@@ -690,7 +692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_release_playlist_mode,
         print_release_playlist_mode_summary,
         argv,
-        expected_errors=(*EXPECTED_CLI_ERRORS, spotify_publisher.SpotifyApiError),
+        expected_errors=(*EXPECTED_CLI_ERRORS, DiscogsAuthenticationError, spotify_publisher.SpotifyApiError),
     )
 
 

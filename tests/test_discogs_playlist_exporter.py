@@ -4,8 +4,10 @@ import io
 import sys
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +39,34 @@ class PlaylistExporterTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
         self.assertEqual(stderr.getvalue(), "Error: bad csv\n")
+
+    def test_authentication_failure_keeps_existing_playlist_csv(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            input_path = directory / "master.csv"
+            output_directory = directory / "playlists"
+            playlist_path = output_directory / "House/House.csv"
+            playlist_path.parent.mkdir(parents=True)
+            playlist_path.write_bytes(b"previous playlist\n")
+            input_path.write_text("release_id,Artist,Title,Playlists\n111,Artist,Album,House\n", encoding="utf-8")
+            error = HTTPError("https://api.discogs.com/releases/111", 401, "Private server detail", Message(), None)
+            with (
+                patch("shared.discogs_api.urlopen", side_effect=error) as send,
+                patch("sys.stdout", new_callable=io.StringIO),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                exit_code = exporter.main([
+                    "--input", str(input_path), "--output-dir", str(output_directory),
+                    "--report", str(directory / "report.txt"), "--cache", str(directory / "cache.json"),
+                    "--discogs-token", "fixture-token", "--no-progress",
+                ])
+            self.assertEqual(exit_code, 1)
+            self.assertIn("HTTP 401", stderr.getvalue())
+            self.assertIn("DISCOGS_TOKEN", stderr.getvalue())
+            self.assertNotIn("Private server detail", stderr.getvalue())
+            self.assertNotIn("fixture-token", stderr.getvalue())
+            self.assertEqual(playlist_path.read_bytes(), b"previous playlist\n")
+            send.assert_called_once()
 
     def test_reports_row_progress_while_exporting_playlist_csvs(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

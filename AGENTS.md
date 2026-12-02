@@ -6,7 +6,10 @@ This project contains small Python CLIs for working with Discogs collection
 export CSV files. The main workflow enriches releases with explicit style and
 genre metadata from Discogs, maps those terms to local playlist labels, exports
 TuneMyMusic-style master CSV files per playlist, and creates split CSVs for
-playlist import batches. The optional Spotify publisher starts from those
+playlist import batches. Live Discogs lookups use a personal access token from
+the process environment, local `.env`, or an explicit token option where
+available. An authentication failure stops the affected step before it
+replaces CSV outputs. The optional Spotify publisher starts from those
 playlist CSVs, can publish matched tracks to Spotify, and still supports
 explicit dry-run previews. It can resolve exact track-search ties between
 Spotify editions whose full source metadata agrees and whose ISRC is shared.

@@ -141,7 +141,7 @@ class SpotifyArtistReviewTests(unittest.TestCase):
         stderr = io.StringIO()
         with (
             patch.dict(os.environ, {"DISCOGS_TOKEN": "fictional-discogs"}, clear=True),
-            patch("discogs_tracklists.http_get", return_value=json.dumps(self.payload)) as discogs,
+            patch("shared.discogs_api.http_get", return_value=json.dumps(self.payload)) as discogs,
             patch.object(review_track_matches, "MusicBrainzClient", side_effect=AssertionError("Unexpected recording lookup")),
             patch("publishers.spotify.client.urllib_transport", side_effect=self.transport),
             patch("publishers.spotify.session.refresh_access_token", side_effect=AssertionError("Unexpected OAuth refresh")),
@@ -156,6 +156,7 @@ class SpotifyArtistReviewTests(unittest.TestCase):
         self.assertEqual({path: path.read_bytes() for path in self.directory.rglob("*") if path.is_file()}, before)
         if discogs.called:
             self.assertEqual(discogs.call_args.args[0], "https://api.discogs.com/releases/321")
+            self.assertEqual(discogs.call_args.kwargs["token"], "fictional-discogs")
         return json.loads(stdout.getvalue()), discogs.call_count
 
     def recording_fixture(self, *, alias: bool = False) -> tuple[PlaylistTrack, dict, dict, dict]:
@@ -233,7 +234,7 @@ class SpotifyArtistReviewTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"DISCOGS_TOKEN": "fictional-discogs"}, clear=True),
-            patch("discogs_tracklists.http_get", return_value=json.dumps(self.payload)) as discogs,
+            patch("shared.discogs_api.http_get", return_value=json.dumps(self.payload)) as discogs,
             patch("urllib.request.OpenerDirector.open", side_effect=musicbrainz),
             patch("publishers.spotify.musicbrainz_recordings.DiscogsRateLimiter.wait_before_request"),
             patch("publishers.spotify.client.urllib_transport", side_effect=self.transport),

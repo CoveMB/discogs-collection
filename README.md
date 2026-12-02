@@ -194,8 +194,8 @@ are skipped. If configured generation, splitting, cleanup, or Spotify publishing
 fails, the final normal playlist publisher does not run. Check the relevant
 report, then rerun after the issue is resolved.
 
-The child enrichment and exporter scripts still read `DISCOGS_TOKEN` from the
-environment. The combined command does not have a separate token option.
+The combined command uses `DISCOGS_TOKEN` from the process environment or `.env`
+for live lookups. [Discogs authentication setup](#authentication-and-rate-limits)
 
 Common path overrides are available when you want the same master file or config
 used across the full workflow:
@@ -861,8 +861,8 @@ preview used a different file. It skips current matches, manual bindings and
 recording-conflict holds. For a missing or stale assessment, run the ordinary
 publisher preview on the same masters and cache first.
 
-The command reads the selected Discogs pressing, using `DISCOGS_TOKEN` when
-set. It verifies each eligible track against the master CSV's exported track
+The command uses `DISCOGS_TOKEN` to read the selected pressing from Discogs.
+It verifies each eligible track against the master CSV's exported track
 number and reports the printed Discogs position separately. When the Discogs
 credit documents a variation, it searches Spotify using the full title and
 the credited and canonical names of the first contributor with a variation.
@@ -1528,15 +1528,8 @@ in place. If a previous CSV cannot be read, or if it is missing the current
 TuneMyMusic columns, the exporter skips the release-change comparison for that
 file and writes a review note.
 
-The exporter uses the same Discogs token environment variable as the enrichment
-script:
-
-```bash
-export DISCOGS_TOKEN="your-token"
-```
-
-It can run without a token, but a token usually gives better Discogs API rate
-limits. Cached releases are not fetched again.
+The exporter uses the shared Discogs token setup for uncached tracklists.
+[Discogs authentication setup](#authentication-and-rate-limits)
 
 The playlist tracklist cache defaults to:
 
@@ -1725,26 +1718,28 @@ notes, or other collection fields.
 
 ## Authentication and rate limits
 
-The script can run without a Discogs token, but a token usually gives better API
-rate limits. You can set it in the environment:
+Discogs requires authentication for live API lookups. Generate a personal
+access token and add it to `.env` in the directory where you run the command.
+[Discogs Developer Settings](https://www.discogs.com/settings/developers)
 
-```bash
-export DISCOGS_TOKEN="your-token"
+```dotenv
+DISCOGS_TOKEN="your-token"
 ```
 
-or pass it directly:
+A nonblank `DISCOGS_TOKEN` in the process environment takes precedence over
+the file. Standalone commands with `--discogs-token` use that value when
+supplied. For release playlists and Spotify track review, `--env-file` selects
+the local credentials file. Cache-only runs and commands that work entirely
+with local data can run without a token.
 
-```bash
-python3 scripts/discogs_style_enricher.py \
-  --export /path/to/new-discogs-export.csv \
-  --discogs-token "your-token"
-```
+If a token is missing or Discogs rejects it with HTTP 401, the affected step
+stops before replacing CSVs. Check which token source the command is using and
+rerun with a valid token. The enricher retries cached lookup errors from earlier
+runs.
 
-By default, uncached lookups use Discogs response headers to stay under the
-reported rate limit. Before the first response, the script starts from Discogs'
-published-style limits: roughly 25 requests per minute without a token and 60
-requests per minute with a token. It keeps a small safety margin so a run is
-less likely to hit `429` responses.
+Uncached lookups use a small safety margin below Discogs' rate limit. The
+client starts at the documented limit of 60 requests per minute and adjusts
+when it receives rate-limit headers.
 
 Set a larger minimum delay when you want to be more conservative:
 
@@ -1910,18 +1905,19 @@ cached results are reused.
 Each script prints a run summary at the end.
 
 Handled runtime errors print a single `Error: ...` line to `stderr` and return
-`1`. This includes file, directory, CSV, JSON, config, cache, validation, and
-supported Spotify API failures for the scripts that can hit those cases.
+`1`. This includes file, directory, CSV, JSON, config, cache, validation,
+Discogs authentication, and supported Spotify API failures for the scripts
+that can hit those cases.
 
 - `discogs_style_enricher.py` returns `0` when the run finishes without lookup
   errors.
 - `discogs_style_enricher.py` returns `2` when the run finishes, but at least
   one lookup ended with an error status.
 - `discogs_style_enricher.py` returns `1` for handled file, directory, processed
-  export collision, and validation errors.
+  export collision, validation, and Discogs authentication errors.
 - `discogs_playlist_mapper.py`, `discogs_playlist_exporter.py`, and
   `discogs_playlist_splitter.py` return `0` on success and `1` for handled file,
-  config, cache, and input validation errors.
+  config, cache, input validation, and applicable Discogs authentication errors.
 - `discogs_make_playlists.py` returns `0` when all configured workflow steps
   return `0`. Otherwise it returns the first nonzero step exit code and skips
   later steps.
@@ -2082,7 +2078,8 @@ Style enricher options:
     Disable seen Discogs terms tracking for this run.
 
 --discogs-token TOKEN
-    Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.
+    Personal access token for live Discogs lookups. Defaults to DISCOGS_TOKEN
+    in the process environment or .env.
 
 --user-agent TEXT
     User-Agent sent to Discogs.
@@ -2141,7 +2138,8 @@ TuneMyMusic playlist exporter options:
     collection/cache/playlist-tracks.cache.json.
 
 --discogs-token TOKEN
-    Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.
+    Personal access token for live Discogs lookups. Defaults to DISCOGS_TOKEN
+    in the process environment or .env.
 
 --user-agent TEXT
     User-Agent sent to Discogs.
@@ -2240,7 +2238,7 @@ release_ids
     collection/cache/spotify-track-matches.cache.json.
 
 --env-file PATH
-    Local env file containing Spotify app settings. Defaults to .env.
+    Local env file for Discogs and Spotify settings. Defaults to .env.
 
 --token-cache PATH
     Spotify token cache path. Defaults to config/cache/spotify-token.cache.json.
@@ -2257,7 +2255,8 @@ release_ids
     default cap.
 
 --discogs-token TOKEN
-    Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.
+    Personal access token for live Discogs lookups. Defaults to DISCOGS_TOKEN
+    in the process environment or local env file.
 
 --user-agent TEXT
     User-Agent sent to Discogs.
