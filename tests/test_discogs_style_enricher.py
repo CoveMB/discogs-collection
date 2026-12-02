@@ -998,7 +998,7 @@ class RateLimitTests(unittest.TestCase):
             body = enricher.http_get(
                 "https://api.discogs.com/releases/1",
                 user_agent="test",
-                token="",
+                token="fixture-token",
                 timeout_seconds=1,
                 accept="application/json",
                 rate_limiter=limiter,

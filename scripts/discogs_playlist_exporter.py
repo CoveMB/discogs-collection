@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +31,8 @@ from discogs_tracklists import (
     tracklist_lookup_from_cache_record,
     tracklist_lookup_to_cache_record,
 )
-from shared.cli import console_section, print_cli_summary, run_cli
+from shared.cli import EXPECTED_CLI_ERRORS, console_section, print_cli_summary, run_cli
+from shared.discogs_api import DiscogsAuthenticationError
 from shared.discogs_columns import RELEASE_ID_COLUMN
 from shared.files import read_csv_file, write_csv_file
 from shared.playlist_selection import playlist_master_path, safe_playlist_filename
@@ -238,6 +238,8 @@ def build_release_export_record(
 
     try:
         lookup = lookup_tracklist(row)
+    except DiscogsAuthenticationError:
+        raise
     except Exception as error:  # noqa: BLE001 - export a reviewable fallback instead of dropping the row.
         reason = f"tracklist lookup failed: {type(error).__name__}: {error}"
         review_notes.append(f"Release ID {release_id}: {reason}")
@@ -612,7 +614,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIRECTORY, help="Directory for per-playlist CSVs. Defaults to collection/playlists.")
     parser.add_argument("--report", type=Path, help="Text report path. Defaults to reports/<timestamp>_discogs_playlist_exporter.txt.")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE_PATH, help="Discogs tracklist cache JSON. Defaults to collection/cache/playlist-tracks.cache.json.")
-    parser.add_argument("--discogs-token", default=os.environ.get("DISCOGS_TOKEN", ""), help="Optional Discogs personal access token. Defaults to DISCOGS_TOKEN.")
+    parser.add_argument("--discogs-token", help="Discogs personal access token for live lookups. Defaults to DISCOGS_TOKEN in the environment or .env.")
     parser.add_argument("--user-agent", default=DEFAULT_USER_AGENT, help="User-Agent sent to Discogs.")
     parser.add_argument("--timeout-seconds", type=int, default=30, help="HTTP timeout per request.")
     parser.add_argument("--request-interval-seconds", type=float, default=DEFAULT_REQUEST_INTERVAL_SECONDS, help="Minimum delay between Discogs requests. Defaults to header-aware throttling.")
@@ -627,7 +629,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run_cli(parse_args, run_playlist_export, print_summary, argv)
+    return run_cli(
+        parse_args, run_playlist_export, print_summary, argv,
+        expected_errors=(*EXPECTED_CLI_ERRORS, DiscogsAuthenticationError),
+    )
 
 
 if __name__ == "__main__":

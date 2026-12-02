@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
-import os
 import re
 import sys
 from collections import Counter
@@ -19,7 +18,7 @@ SCRIPTS_DIRECTORY = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIRECTORY))
 
-from discogs_tracklists import clean_discogs_artist_name, fetch_release_payload, included_track_items, parse_artists
+from discogs_tracklists import clean_discogs_artist_name, included_track_items, parse_artists, release_api_url
 from publishers.spotify.authorization_flow import DEFAULT_AUTHORIZE_SCOPES
 from publishers.spotify.client import (
     SpotifyApiError,
@@ -83,7 +82,7 @@ from publishers.spotify.recording_proposals import (
     track_id,
 )
 from publishers.spotify.session import SpotifySession, get_spotify_access_token, load_existing_token
-from shared.discogs_api import DEFAULT_REQUEST_INTERVAL_SECONDS, DiscogsRateLimiter, default_discogs_rate_limit
+from shared.discogs_api import DiscogsAuthenticationError, make_http_json_getter
 from shared.workflow_paths import DEFAULT_SPOTIFY_MATCH_CACHE_PATH
 
 
@@ -847,11 +846,12 @@ def review_release(args: argparse.Namespace) -> list[ReviewRow]:
     search = SpotifySearch(args)
     payload = None
     if pending:
-        token = os.environ.get("DISCOGS_TOKEN", "")
-        rate_limiter = DiscogsRateLimiter(DEFAULT_REQUEST_INTERVAL_SECONDS, default_discogs_rate_limit(token))
+        get_json = make_http_json_getter("DiscogsSpotifyTrackReview/1.0", None, 30, env_path=args.env_file)
         try:
-            payload = fetch_release_payload(args.release_id, token, "DiscogsSpotifyTrackReview/1.0", 30, rate_limiter)
+            payload = get_json(release_api_url(args.release_id))
             bind_discogs_sources(payload, args.release_id, pending)
+        except DiscogsAuthenticationError:
+            raise
         except json.JSONDecodeError:
             for _, row in pending:
                 row.status, row.reason = "source_unverified", "Discogs returned invalid JSON."
@@ -896,7 +896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--release-id", type=positive_release_id, required=True)
     parser.add_argument("--playlist-output-directory", type=Path, required=True)
     parser.add_argument("--match-cache", type=Path, default=DEFAULT_SPOTIFY_MATCH_CACHE_PATH)
-    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH)
+    parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_PATH, help="Local env file for Discogs and Spotify settings. Defaults to .env.")
     parser.add_argument("--token-cache", type=Path, default=DEFAULT_TOKEN_CACHE_PATH)
     parser.add_argument(
         "--proposals", type=Path,
@@ -912,7 +912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 protected=(args.token_cache, args.env_file),
             )
         rows = review_release(args)
-    except (ValueError, OSError) as error:
+    except (DiscogsAuthenticationError, ValueError, OSError) as error:
         print(f"Spotify track match review: {error}", file=sys.stderr)
         return 1
     report = {

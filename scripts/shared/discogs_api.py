@@ -5,22 +5,52 @@ from __future__ import annotations
 import datetime as dt
 import email.utils
 import json
+import os
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from typing import Protocol
+from http.client import HTTPMessage
+from pathlib import Path
+from typing import IO, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from shared.env import DEFAULT_ENV_PATH, load_env_file
 
 
-DISCOGS_API_ROOT = "https://api.discogs.com"
+DISCOGS_API_HOST = "api.discogs.com"
+DISCOGS_API_ROOT = f"https://{DISCOGS_API_HOST}"
 DEFAULT_REQUEST_INTERVAL_SECONDS = 0.0
 DISCOGS_RATE_LIMIT_WINDOW_SECONDS = 60.0
 DISCOGS_RATE_LIMIT_SAFETY_MARGIN = 2
 DISCOGS_AUTHENTICATED_RATE_LIMIT = 60
-DISCOGS_UNAUTHENTICATED_RATE_LIMIT = 25
+DISCOGS_TOKEN_KEY = "DISCOGS_TOKEN"
 MAX_RETRIES = 3
+DISCOGS_ORIGIN_ERROR = f"Discogs API requests must stay on {DISCOGS_API_ROOT}."
+
+
+class DiscogsAuthenticationError(RuntimeError):
+    """A Discogs request could not be authenticated safely."""
+
+
+def is_discogs_api_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "https" and parts.netloc.lower() in {DISCOGS_API_HOST, f"{DISCOGS_API_HOST}:443"}
+
+
+class DiscogsRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str,
+    ) -> Request | None:
+        if not is_discogs_api_url(newurl):
+            fp.close()
+            raise DiscogsAuthenticationError(DISCOGS_ORIGIN_ERROR)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+urlopen = build_opener(DiscogsRedirectHandler()).open
 
 
 class DiscogsRateLimiterProtocol(Protocol):
@@ -158,28 +188,45 @@ def parse_retry_after_seconds(headers: object) -> float | None:
         return max(0.0, (retry_at - dt.datetime.now(dt.UTC)).total_seconds())
 
 
-def default_discogs_rate_limit(token: str) -> int:
+def configured_discogs_token(override: str | None, env_path: Path) -> str:
+    if override is not None:
+        return override
+    token = os.environ.get(DISCOGS_TOKEN_KEY, "").strip()
     if token:
-        return DISCOGS_AUTHENTICATED_RATE_LIMIT
-    return DISCOGS_UNAUTHENTICATED_RATE_LIMIT
+        return token
+    try:
+        return load_env_file(env_path).get(DISCOGS_TOKEN_KEY, "")
+    except (OSError, ValueError):
+        raise DiscogsAuthenticationError(
+            "Could not read the Discogs token from the local env file. Check the DISCOGS_TOKEN assignment."
+        ) from None
 
 
 def make_http_json_getter(
     user_agent: str,
-    token: str,
+    token: str | None,
     timeout_seconds: int,
     request_interval_seconds: float = DEFAULT_REQUEST_INTERVAL_SECONDS,
+    *,
+    env_path: Path = DEFAULT_ENV_PATH,
 ) -> Callable[[str], Mapping[str, object] | None]:
     rate_limiter = DiscogsRateLimiter(
         fallback_request_interval_seconds=request_interval_seconds,
-        initial_rate_limit=default_discogs_rate_limit(token),
+        initial_rate_limit=DISCOGS_AUTHENTICATED_RATE_LIMIT,
     )
+    token_lock = threading.Lock()
+    resolved_token: str | None = None
 
     def get_json(url: str) -> Mapping[str, object] | None:
+        nonlocal resolved_token
+        with token_lock:
+            if resolved_token is None:
+                resolved_token = configured_discogs_token(token, env_path)
+            request_token = resolved_token
         body = http_get(
             url,
             user_agent=user_agent,
-            token=token,
+            token=request_token,
             timeout_seconds=timeout_seconds,
             accept="application/json",
             rate_limiter=rate_limiter,
@@ -199,6 +246,16 @@ def http_get(
     accept: str,
     rate_limiter: DiscogsRateLimiterProtocol | None = None,
 ) -> str | None:
+    if not is_discogs_api_url(url):
+        raise DiscogsAuthenticationError(DISCOGS_ORIGIN_ERROR)
+    token = token.strip()
+    if not token:
+        raise DiscogsAuthenticationError(
+            "Discogs API requests require a personal access token. Set DISCOGS_TOKEN in the environment or local .env file."
+        )
+    if not token.isascii() or not token.isprintable() or " " in token:
+        raise DiscogsAuthenticationError("DISCOGS_TOKEN must contain a single personal access token.")
+
     last_error = ""
     for attempt_number in range(1, MAX_RETRIES + 1):
         try:
@@ -211,6 +268,11 @@ def http_get(
                     rate_limiter.update_from_headers(response.headers)
                 return body
         except HTTPError as error:
+            if error.code == 401:
+                error.close()
+                raise DiscogsAuthenticationError(
+                    "Discogs rejected the personal access token (HTTP 401). Check DISCOGS_TOKEN or the token supplied to this command."
+                ) from None
             last_error = f"HTTP {error.code}"
             error_headers = getattr(error, "headers", None)
             if rate_limiter and error_headers:
@@ -232,7 +294,4 @@ def http_get(
 
 
 def build_headers(user_agent: str, token: str, accept: str) -> dict[str, str]:
-    headers = {"Accept": accept, "User-Agent": user_agent}
-    if token:
-        headers["Authorization"] = f"Discogs token={token}"
-    return headers
+    return {"Accept": accept, "User-Agent": user_agent, "Authorization": f"Discogs token={token}"}

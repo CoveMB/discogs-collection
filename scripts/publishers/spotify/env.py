@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import os
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.env import DEFAULT_ENV_PATH, load_env_file
 
-DEFAULT_ENV_PATH = Path(".env")
+
 DEFAULT_TOKEN_CACHE_PATH = Path("config/cache/spotify-token.cache.json")
 SPOTIFY_CLIENT_ID_KEY = "SPOTIFY_CLIENT_ID"
 SPOTIFY_REDIRECT_URI_KEY = "SPOTIFY_REDIRECT_URI"
@@ -19,37 +19,6 @@ class SpotifySettings:
     client_id: str
     redirect_uri: str
     token_cache_path: Path = DEFAULT_TOKEN_CACHE_PATH
-
-
-def load_env_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.exists():
-        return values
-
-    for line_number, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            raise ValueError(f"malformed env line {line_number}: expected KEY=value")
-        key, raw_value = line.split("=", 1)
-        clean_key = key.strip()
-        if not clean_key:
-            raise ValueError(f"malformed env line {line_number}: missing key")
-        values[clean_key] = parse_env_value(raw_value.strip())
-    return values
-
-
-def parse_env_value(value: str) -> str:
-    if not value:
-        return ""
-    try:
-        parsed = shlex.split(value, comments=False, posix=True)
-    except ValueError:
-        return value.strip('"').strip("'")
-    if not parsed:
-        return ""
-    return parsed[0]
 
 
 def load_spotify_settings(env_path: Path = DEFAULT_ENV_PATH, token_cache_path: Path = DEFAULT_TOKEN_CACHE_PATH) -> SpotifySettings:

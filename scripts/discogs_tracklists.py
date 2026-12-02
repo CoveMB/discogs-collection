@@ -12,11 +12,10 @@ from typing import NamedTuple
 from shared.discogs_api import (
     DEFAULT_REQUEST_INTERVAL_SECONDS,
     DISCOGS_API_ROOT,
-    DiscogsRateLimiter,
-    default_discogs_rate_limit,
-    http_get,
+    make_http_json_getter,
 )
 from shared.discogs_columns import RELEASE_ID_COLUMN
+from shared.env import DEFAULT_ENV_PATH
 from shared.files import write_json_file
 from shared.text import clean_cell
 
@@ -150,59 +149,31 @@ def first_year(value: str) -> str:
 
 def fetch_release_tracklist(
     row: Mapping[str, str],
-    token: str,
-    user_agent: str,
-    timeout_seconds: int,
-    rate_limiter: DiscogsRateLimiter,
+    get_json: Callable[[str], Mapping[str, object] | None],
 ) -> ReleaseTracklistLookup:
     release_id = clean_cell(row.get(RELEASE_ID_COLUMN, ""))
-    payload = fetch_release_payload(release_id, token, user_agent, timeout_seconds, rate_limiter)
+    payload = get_json(release_api_url(release_id))
     return release_tracklist_from_payload(release_id, payload if isinstance(payload, Mapping) else {}, row)
-
-
-def fetch_release_payload(
-    release_id: str,
-    token: str,
-    user_agent: str,
-    timeout_seconds: int,
-    rate_limiter: DiscogsRateLimiter,
-) -> object:
-    body = http_get(
-        release_api_url(release_id),
-        user_agent=user_agent,
-        token=token,
-        timeout_seconds=timeout_seconds,
-        accept="application/json",
-        rate_limiter=rate_limiter,
-    )
-    return json.loads(body or "{}")
 
 
 def make_cached_tracklist_lookup(
     cache_path: Path,
-    token: str,
+    token: str | None,
     user_agent: str,
     timeout_seconds: int,
     request_interval_seconds: float = DEFAULT_REQUEST_INTERVAL_SECONDS,
+    *,
+    env_path: Path = DEFAULT_ENV_PATH,
 ) -> Callable[[Mapping[str, str]], ReleaseTracklistLookup]:
     cache = load_tracklist_cache(cache_path)
-    rate_limiter = DiscogsRateLimiter(
-        fallback_request_interval_seconds=request_interval_seconds,
-        initial_rate_limit=default_discogs_rate_limit(token),
-    )
+    get_json = make_http_json_getter(user_agent, token, timeout_seconds, request_interval_seconds, env_path=env_path)
 
     def lookup(row: Mapping[str, str]) -> ReleaseTracklistLookup:
         release_id = clean_cell(row.get(RELEASE_ID_COLUMN, ""))
         cached_lookup = cache.get(release_id)
         if cached_lookup:
             return cached_lookup
-        lookup_result = fetch_release_tracklist(
-            row=row,
-            token=token,
-            user_agent=user_agent,
-            timeout_seconds=timeout_seconds,
-            rate_limiter=rate_limiter,
-        )
+        lookup_result = fetch_release_tracklist(row, get_json)
         cache[release_id] = lookup_result
         save_tracklist_cache(cache_path, cache)
         return lookup_result

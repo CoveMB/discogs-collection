@@ -1,13 +1,17 @@
 import csv
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, chdir, contextmanager
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -203,6 +207,7 @@ def patched_discogs(
     blocked_release_ids: set[str] | None = None,
 ):
     with ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ, {"DISCOGS_TOKEN": "fixture-token"}))
         stack.enter_context(
             patch(
                 "shared.discogs_api.urlopen",
@@ -215,7 +220,6 @@ def patched_discogs(
             )
         )
         stack.enter_context(patch("shared.discogs_api.DiscogsRateLimiter", FastDiscogsRateLimiter))
-        stack.enter_context(patch("discogs_tracklists.DiscogsRateLimiter", FastDiscogsRateLimiter))
         yield
 
 
@@ -312,6 +316,81 @@ def make_collection_args(
 
 
 class DiscogsReleasePlaylistE2ETests(unittest.TestCase):
+    def test_combined_workflow_uses_dotenv_for_discogs_and_retries_legacy_lookup_errors(self):
+        with tempfile.TemporaryDirectory() as temporary_directory, chdir(temporary_directory):
+            directory = Path(temporary_directory)
+            export_path = directory / "export.csv"
+            master_path = directory / "master.csv"
+            enrichment_cache_path = directory / "enrichment.cache.json"
+            playlist_directory = directory / "playlists"
+            playlist_config = directory / "playlist-map.json"
+            write_discogs_export(export_path, ("111",))
+            write_json(playlist_config, {"excluded_terms": ["Electronic"], "playlists": {"House": ["House"]}})
+            legacy_failure = {"values": [], "source": "api_release", "status": "error", "notes": "HTTP 401"}
+            write_json(enrichment_cache_path, {
+                "schema_version": 2,
+                "record_type": "discogs_release_metadata",
+                "records": {"111": {"style": legacy_failure, "genre": legacy_failure}},
+            })
+            arguments = make_collection_args(
+                export_path=export_path,
+                master_path=master_path,
+                playlist_config_path=playlist_config,
+                workflow_config_path=directory / "workflow.json",
+                playlist_output_dir=playlist_directory,
+                enrichment_cache_path=enrichment_cache_path,
+                tracklist_cache_path=directory / "tracklists.cache.json",
+                reports_dir=directory / "reports",
+                run_name="authentication",
+                publisher=None,
+                publisher_config_path=directory / "publisher.json",
+            ) + ["--skip-publish-playlist"]
+            release_url = "https://api.discogs.com/releases/111"
+            master_url = "https://api.discogs.com/masters/222"
+            release = dict(discogs_release_payload("111", styles=[]), master_id=222)
+            responses = {release_url: release, master_url: {"styles": ["House"]}}
+            requests: list[tuple[str, str | None]] = []
+
+            def send(request: Request, *, timeout: int) -> FakeDiscogsResponse:
+                self.assertGreater(timeout, 0)
+                header = request.get_header("Authorization")
+                requests.append((request.full_url, header))
+                if header != "Discogs token=fixture-token":
+                    raise HTTPError(request.full_url, 401, "Synthetic unauthorized", Message(), None)
+                return FakeDiscogsResponse(responses[request.full_url])
+
+            env_path = directory / ".env"
+            env_path.write_text('DISCOGS_TOKEN="fixture-token"\n', encoding="utf-8")
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch("shared.discogs_api.urlopen", side_effect=send),
+                patch("shared.discogs_api.DiscogsRateLimiter", FastDiscogsRateLimiter),
+                patch("sys.stdout", new_callable=io.StringIO),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                self.assertEqual(make_playlists.main(arguments), 0, stderr.getvalue())
+                self.assertEqual(requests, [
+                    (release_url, "Discogs token=fixture-token"),
+                    (master_url, "Discogs token=fixture-token"),
+                    (release_url, "Discogs token=fixture-token"),
+                ])
+                self.assertEqual(read_csv_rows(master_path)[0]["Style"], "House")
+                self.assertEqual(release_ids_from_csv(playlist_directory / "House/House.csv", "Release Id"), ["111"])
+
+                requests.clear()
+                env_path.write_text("malformed config without credentials\n", encoding="utf-8")
+                self.assertEqual(make_playlists.main(arguments), 0, stderr.getvalue())
+                self.assertEqual(requests, [])
+
+                write_discogs_export(export_path, ("333",))
+                previous_master = master_path.read_bytes()
+                env_path.write_text("# No Discogs credentials\n", encoding="utf-8")
+                self.assertEqual(make_playlists.main(arguments), 1)
+                self.assertIn("DISCOGS_TOKEN", stderr.getvalue())
+                self.assertIn("Stopping before Discogs playlist mapper", stderr.getvalue())
+                self.assertEqual(requests, [])
+                self.assertEqual(master_path.read_bytes(), previous_master)
+
     def test_allow_partial_configured_publish_previews_and_applies_the_ordered_matched_subset(self):
         from dataclasses import replace
         from publishers.spotify.client import SpotifyPlaylist, SpotifyPlaylistItem
